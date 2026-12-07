@@ -12,7 +12,7 @@ import logging
 import os
 import subprocess
 from datetime import datetime
-from typing import Dict, Optional, Any
+from typing import Any, Optional
 from ..core.config_manager import get_config
 
 logger = logging.getLogger(__name__)
@@ -46,7 +46,7 @@ class KnockKnockScanner:
 
     KNOCKKNOCK_PATH = "/Applications/KnockKnock.app/Contents/MacOS/KnockKnock"
 
-    def __init__(self, api_key: Optional[str] = None):
+    def __init__(self, api_key: Optional[str] = None) -> None:
         """
         Initialize KnockKnock scanner.
 
@@ -62,7 +62,7 @@ class KnockKnockScanner:
         """Check if KnockKnock is installed and accessible."""
         return os.path.exists(self.KNOCKKNOCK_PATH) and os.access(self.KNOCKKNOCK_PATH, os.X_OK)
 
-    def run_scan(self, skip_virustotal: bool = False) -> Optional[Dict[str, Any]]:
+    def run_scan(self, skip_virustotal: bool = False) -> Optional[dict[str, Any]]:
         """
         Run a KnockKnock scan.
 
@@ -109,7 +109,8 @@ class KnockKnockScanner:
                 cmd,
                 capture_output=True,
                 text=True,
-                timeout=300  # 5 minute timeout
+                # 5 minute timeout
+                timeout=300
             )
 
             if result.returncode != 0:
@@ -154,8 +155,8 @@ class KnockKnockScanner:
 
                 return scan_result
 
-            except json.JSONDecodeError as e:
-                logger.error(f"Failed to parse KnockKnock JSON output: {e}")
+            except json.JSONDecodeError:
+                logger.exception("Failed to parse KnockKnock JSON output")
                 logger.error(f"First 500 chars of stdout: {result.stdout[:500]}")
                 logger.error(f"STDERR: {result.stderr}")
                 return None
@@ -163,8 +164,8 @@ class KnockKnockScanner:
         except subprocess.TimeoutExpired:
             logger.error("KnockKnock scan timed out after 5 minutes")
             return None
-        except Exception as e:
-            logger.error(f"Error running KnockKnock scan: {e}")
+        except Exception:
+            logger.exception("Error running KnockKnock scan")
             return None
 
     def run_baseline_scan(self) -> bool:
@@ -210,7 +211,7 @@ class KnockKnockScanner:
             logger.warning("KnockKnock post-installation scan failed")
             return False
 
-    def compare_scans(self) -> Dict[str, Any]:
+    def compare_scans(self) -> dict[str, Any]:
         """
         Compare baseline and post-installation scans.
 
@@ -292,11 +293,15 @@ class KnockKnockScanner:
             "removed_count": len(removed_items)
         }
 
-        logger.info(f"KnockKnock comparison: {len(new_items)} new, {len(modified_items)} modified, {len(removed_items)} removed")
+        logger.info(
+            f"KnockKnock comparison: {len(new_items)} new, {len(modified_items)} modified, "
+            f"{len(removed_items)} removed"
+        )
 
         return comparison
 
-    def _get_item_identifier(self, item: Dict) -> str:
+    @staticmethod
+    def _get_item_identifier(item: dict[str, Any]) -> str:
         """
         Extract a unique identifier from a KnockKnock item.
 
@@ -314,7 +319,7 @@ class KnockKnockScanner:
         # Fallback to string representation
         return str(item)
 
-    def get_scan_summary(self) -> Dict[str, Any]:
+    def get_scan_summary(self) -> dict[str, Any]:
         """
         Get a summary of scan results for reporting.
 

@@ -7,9 +7,13 @@ File and path utilities for InstallAudit.
 import os
 import logging
 from pathlib import Path
-from typing import Optional
+from collections.abc import Sequence
+from typing import Any, Optional, Union
 
 logger = logging.getLogger(__name__)
+
+
+EventData = Union[str, int, float, bool, None, dict[str, Any], list[Any]]
 
 
 class FileHelpers:
@@ -18,12 +22,12 @@ class FileHelpers:
     # Constants for duplicated string literals
     ICNS_EXTENSION = '.icns'
 
-    def __init__(self):
+    def __init__(self) -> None:
         """Initialize FileHelpers."""
         pass
 
     @staticmethod
-    def create_directory_with_permissions(directory_path, permissions=0o777):
+    def create_directory_with_permissions(directory_path: Union[str, Path], permissions: int = 0o777) -> bool:
         """
         Create directory with proper permissions and ensure user ownership.
 
@@ -61,18 +65,19 @@ class FileHelpers:
                     # Don't fail if we can't modify parent directories
                     logger.debug(f"Could not set permissions on {current}: {e}")
                 current = current.parent
-                if current == Path('/'):  # Stop at root
+                # Stop at root
+                if current == Path('/'):
                     break
 
             logger.debug(f"Created directory with permissions {oct(permissions)}: {path}")
             return True
 
-        except Exception as e:
-            logger.error(f"Failed to create directory {directory_path} with proper permissions: {e}")
+        except Exception:
+            logger.exception(f"Failed to create directory {directory_path} with proper permissions")
             return False
 
     @staticmethod
-    def set_file_permissions(file_path, permissions=0o777):
+    def set_file_permissions(file_path: Union[str, Path], permissions: int = 0o777) -> bool:
         """
         Set proper permissions on a file.
 
@@ -92,11 +97,11 @@ class FileHelpers:
             logger.debug(f"Set file permissions {oct(permissions)}: {file_path}")
             return True
 
-        except Exception as e:
-            logger.error(f"Failed to set permissions on {file_path}: {e}")
+        except Exception:
+            logger.exception(f"Failed to set permissions on {file_path}")
             return False
 
-    def _clean_event_data(self, event_data):
+    def _clean_event_data(self, event_data: EventData) -> EventData:
         """
         Clean up event data by removing escape characters and formatting paths.
         """
@@ -118,7 +123,8 @@ class FileHelpers:
             return [self._clean_event_data(item) for item in event_data]
         return event_data
 
-    def _clean_path(self, path):
+    @staticmethod
+    def _clean_path(path: Optional[str]) -> str:
         """
         Clean up path strings by removing extra quotes and escape characters.
         """
@@ -140,17 +146,19 @@ class FileHelpers:
         # Add back a single set of quotes
         return f'"{cleaned}"'
 
-    def _calculate_disk_impact(self):
+    @staticmethod
+    def _calculate_disk_impact() -> int:
         """Calculate disk space impact in bytes (free space on /)"""
         try:
             statvfs = os.statvfs('/')
             free_bytes = statvfs.f_frsize * statvfs.f_bavail
             return free_bytes
-        except Exception as e:
-            logger.error(f"Error calculating disk impact: {e}")
+        except Exception:
+            logger.exception("Error calculating disk impact")
             return -1
 
-    def get_save_location(self, default_path: str = None) -> str:
+    @staticmethod
+    def get_save_location(default_path: Optional[str] = None) -> str:
         """
         Prompt user for save location with drag-and-drop support.
 
@@ -184,8 +192,10 @@ class FileHelpers:
                 # Clean up drag-and-drop paths - remove quotes and unescape shell-escaped characters
                 # macOS terminal escapes special chars like |, &, (, ), etc. with backslashes
                 import re
-                save_path = save_path.strip('"').strip("'")  # Remove surrounding quotes
-                save_path = re.sub(r'\\(.)', r'\1', save_path)  # Remove escape backslashes
+                # Remove surrounding quotes
+                save_path = save_path.strip('"').strip("'")
+                # Remove escape backslashes
+                save_path = re.sub(r'\\(.)', r'\1', save_path)
 
                 # Validate the path exists
                 if not os.path.exists(save_path):
@@ -221,6 +231,48 @@ class FileHelpers:
         print(f"✅ Save location: {save_path}")
         return save_path
 
+    @staticmethod
+    def _first_icon_file(icon_files: Optional[Sequence[str]]) -> Optional[str]:
+        """Return the first entry of an icon file list, or None if empty."""
+        return icon_files[0] if icon_files else None
+
+    @staticmethod
+    def _primary_icon_file(icons_dict: object) -> Optional[str]:
+        """Return the first CFBundlePrimaryIcon icon file, or None if the list is empty or a level isn't a dict."""
+        primary_icon = icons_dict.get('CFBundlePrimaryIcon') if isinstance(icons_dict, dict) else None
+        if not isinstance(primary_icon, dict):
+            return None
+        return FileHelpers._first_icon_file(primary_icon.get('CFBundleIconFiles'))
+
+    @staticmethod
+    def _find_icon_file_name(info_plist: dict[str, Any]) -> Optional[str]:
+        """Find the icon file name declared in an Info.plist dictionary."""
+        for key in ['CFBundleIconFile', 'CFBundleIcons', 'CFBundleIconFiles']:
+            if key not in info_plist:
+                continue
+            if key == 'CFBundleIconFile':
+                return info_plist[key]
+            if key == 'CFBundleIcons':
+                # Modern icon format - try to get primary icon
+                icon_file = FileHelpers._primary_icon_file(info_plist[key])
+            else:
+                icon_file = FileHelpers._first_icon_file(info_plist[key])
+            if icon_file:
+                return icon_file
+        return None
+
+    def _resolve_icon_source(self, resources_path: str, icon_file: str, icon_source_path: str) -> Optional[str]:
+        """Return an existing icon source path (trying a double-extension fallback), or None."""
+        if os.path.exists(icon_source_path):
+            return icon_source_path
+        # Try without .icns extension in case it was double-added
+        alt_icon_file = icon_file.replace(self.ICNS_EXTENSION, '')
+        alt_icon_source_path = os.path.join(resources_path, alt_icon_file + self.ICNS_EXTENSION)
+        if os.path.exists(alt_icon_source_path):
+            return alt_icon_source_path
+        logger.warning(f"Icon file not found at {icon_source_path}")
+        return None
+
     def extract_app_icon(self, app_path: str, save_location: str, munki_item_name: str) -> Optional[str]:
         """
         Extract the application's icon file and save it to the specified location.
@@ -238,7 +290,9 @@ class FileHelpers:
             import shutil
 
             # Create munki item folder in the save location
-            clean_munki_name = munki_item_name.replace(' ', '_').replace('.app', '').replace('/', '_').replace('\\', '_')
+            clean_munki_name = (
+                munki_item_name.replace(' ', '_').replace('.app', '').replace('/', '_').replace('\\', '_')
+            )
             munki_folder = os.path.join(save_location, clean_munki_name)
 
             # Create the munki folder if it doesn't exist
@@ -255,27 +309,7 @@ class FileHelpers:
                 info_plist = plistlib.load(f)
 
             # Look for icon file name in Info.plist
-            icon_file = None
-            for key in ['CFBundleIconFile', 'CFBundleIcons', 'CFBundleIconFiles']:
-                if key in info_plist:
-                    if key == 'CFBundleIconFile':
-                        icon_file = info_plist[key]
-                        break
-                    elif key == 'CFBundleIcons':
-                        # Modern icon format - try to get primary icon
-                        icons_dict = info_plist[key]
-                        if 'CFBundlePrimaryIcon' in icons_dict:
-                            primary_icon = icons_dict['CFBundlePrimaryIcon']
-                            if 'CFBundleIconFiles' in primary_icon:
-                                icon_files = primary_icon['CFBundleIconFiles']
-                                if icon_files:
-                                    icon_file = icon_files[0]  # Use first icon file
-                                    break
-                    elif key == 'CFBundleIconFiles':
-                        icon_files = info_plist[key]
-                        if icon_files:
-                            icon_file = icon_files[0]  # Use first icon file
-                            break
+            icon_file = self._find_icon_file_name(info_plist)
 
             if not icon_file:
                 logger.warning(f"No icon file specified in Info.plist for {app_path}")
@@ -289,15 +323,9 @@ class FileHelpers:
             resources_path = os.path.join(app_path, 'Contents', 'Resources')
             icon_source_path = os.path.join(resources_path, icon_file)
 
-            if not os.path.exists(icon_source_path):
-                # Try without .icns extension in case it was double-added
-                alt_icon_file = icon_file.replace(self.ICNS_EXTENSION, '')
-                alt_icon_source_path = os.path.join(resources_path, alt_icon_file + self.ICNS_EXTENSION)
-                if os.path.exists(alt_icon_source_path):
-                    icon_source_path = alt_icon_source_path
-                else:
-                    logger.warning(f"Icon file not found at {icon_source_path}")
-                    return None
+            icon_source_path = self._resolve_icon_source(resources_path, icon_file, icon_source_path)
+            if icon_source_path is None:
+                return None
 
             # Create destination filename using munki item name
             dest_filename = f"{clean_munki_name}{self.ICNS_EXTENSION}"
@@ -312,6 +340,6 @@ class FileHelpers:
             return dest_path
 
         except Exception as e:
-            logger.error(f"Error extracting icon from {app_path}: {e}")
+            logger.exception(f"Error extracting icon from {app_path}")
             print(f"   ⚠️  Could not extract icon: {e}")
             return None

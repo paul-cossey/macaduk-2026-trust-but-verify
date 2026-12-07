@@ -12,7 +12,7 @@ import os
 import shutil
 import subprocess
 import tempfile
-from typing import List, Dict, Any, Optional
+from typing import Any, Optional
 
 from .dmg_mounter import mount_dmg, unmount_dmg
 
@@ -31,15 +31,15 @@ class BinaryExtractor:
     - Clean up temporary files
     """
 
-    def __init__(self):
+    def __init__(self) -> None:
         """Initialize binary extractor."""
         self.temp_dirs = []
 
-    def __del__(self):
+    def __del__(self) -> None:
         """Clean up temporary directories on deletion."""
         self.cleanup()
 
-    def cleanup(self):
+    def cleanup(self) -> None:
         """Remove all temporary directories created during extraction."""
         for temp_dir in self.temp_dirs:
             if os.path.exists(temp_dir):
@@ -50,7 +50,7 @@ class BinaryExtractor:
                     logger.warning(f"Failed to clean up {temp_dir}: {e}")
         self.temp_dirs.clear()
 
-    def extract_binaries(self, file_path: str) -> List[Dict[str, Any]]:
+    def extract_binaries(self, file_path: str) -> list[dict[str, Any]]:
         """
         Extract all Mach-O binaries from a DMG, PKG, or archive file.
 
@@ -76,7 +76,7 @@ class BinaryExtractor:
         file_name = os.path.basename(file_path).lower()
 
         # Check for compound extensions like .tar.gz
-        if file_name.endswith('.tar.gz') or file_name.endswith('.tar.bz2') or file_name.endswith('.tar.xz'):
+        if file_name.endswith(('.tar.gz', '.tar.bz2', '.tar.xz')):
             return self._extract_from_archive(file_path)
         elif file_ext == '.dmg':
             return self._extract_from_dmg(file_path)
@@ -91,7 +91,7 @@ class BinaryExtractor:
             logger.warning(f"Unsupported file type: {file_ext}")
             return []
 
-    def _extract_from_dmg(self, dmg_path: str) -> List[Dict[str, Any]]:
+    def _extract_from_dmg(self, dmg_path: str) -> list[dict[str, Any]]:
         """
         Extract binaries from a DMG file.
 
@@ -134,12 +134,14 @@ class BinaryExtractor:
                 # Check for direct binaries (less common)
                 elif os.path.isfile(item_path):
                     if self._is_macho_binary(item_path):
-                        binaries.append(self._get_binary_info(item_path, item_path, source_app=dmg_name, copy_to_temp=temp_dir))
+                        binaries.append(self._get_binary_info(
+                            item_path, item_path, source_app=dmg_name, copy_to_temp=temp_dir
+                        ))
 
         except subprocess.TimeoutExpired:
-            logger.error("DMG mount operation timed out")
-        except Exception as e:
-            logger.error(f"Error extracting from DMG: {e}")
+            logger.exception("DMG mount operation timed out")
+        except Exception:
+            logger.exception("Error extracting from DMG")
         finally:
             # Unmount DMG
             if mount_point:
@@ -147,7 +149,7 @@ class BinaryExtractor:
 
         return binaries
 
-    def _extract_from_pkg(self, pkg_path: str) -> List[Dict[str, Any]]:
+    def _extract_from_pkg(self, pkg_path: str) -> list[dict[str, Any]]:
         """
         Extract binaries from a PKG file.
 
@@ -181,17 +183,7 @@ class BinaryExtractor:
                 logger.error(f"Failed to expand PKG: {result.stderr}")
                 return []
 
-            # Log the structure of the expanded package for debugging
-            logger.debug("Expanded package structure:")
-            for root, _dirs, files in os.walk(temp_dir):
-                rel_root = os.path.relpath(root, temp_dir)
-                logger.debug(f"  {rel_root}/")
-                for f in files[:10]:  # Limit to first 10 files per directory
-                    file_path = os.path.join(root, f)
-                    size = os.path.getsize(file_path) if os.path.exists(file_path) else 0
-                    logger.debug(f"    {f} ({size} bytes)")
-                if len(files) > 10:
-                    logger.debug(f"    ... and {len(files) - 10} more files")
+            self._log_expanded_structure(temp_dir)
 
             # First, scan the expanded package directory for app bundles
             # With --expand-full, the Payload is already decompressed into a Payload/ directory
@@ -204,26 +196,45 @@ class BinaryExtractor:
                         binaries.extend(self._scan_app_bundle(app_path, source_package=pkg_name))
 
             # Also scan for any loose binaries in non-.app directories
-            for root, _dirs, files in os.walk(temp_dir):
-                # Skip .app bundle contents (already scanned above)
-                if '.app/' in root or root.endswith('.app'):
-                    continue
-
-                for file in files:
-                    file_path = os.path.join(root, file)
-                    if os.path.isfile(file_path) and not os.path.islink(file_path):
-                        if self._is_macho_binary(file_path):
-                            binary_info = self._get_binary_info(file_path, temp_dir, source_app=pkg_name)
-                            binaries.append(binary_info)
+            self._scan_loose_binaries(temp_dir, pkg_name, binaries)
 
         except subprocess.TimeoutExpired:
-            logger.error("PKG extraction timed out")
-        except Exception as e:
-            logger.error(f"Error extracting from PKG: {e}")
+            logger.exception("PKG extraction timed out")
+        except Exception:
+            logger.exception("Error extracting from PKG")
 
         return binaries
 
-    def _extract_from_archive(self, archive_path: str) -> List[Dict[str, Any]]:
+    @staticmethod
+    def _log_expanded_structure(temp_dir: str) -> None:
+        """Log the structure of an expanded package for debugging."""
+        logger.debug("Expanded package structure:")
+        for root, _dirs, files in os.walk(temp_dir):
+            rel_root = os.path.relpath(root, temp_dir)
+            logger.debug(f"  {rel_root}/")
+            # Limit to first 10 files per directory
+            for f in files[:10]:
+                file_path = os.path.join(root, f)
+                size = os.path.getsize(file_path) if os.path.exists(file_path) else 0
+                logger.debug(f"    {f} ({size} bytes)")
+            if len(files) > 10:
+                logger.debug(f"    ... and {len(files) - 10} more files")
+
+    def _scan_loose_binaries(self, temp_dir: str, pkg_name: str, binaries: list[dict[str, Any]]) -> None:
+        """Append Mach-O binaries found outside .app bundles in an expanded package to binaries."""
+        for root, _dirs, files in os.walk(temp_dir):
+            # Skip .app bundle contents (already scanned separately)
+            if '.app/' in root or root.endswith('.app'):
+                continue
+
+            for file in files:
+                file_path = os.path.join(root, file)
+                if not os.path.isfile(file_path) or os.path.islink(file_path):
+                    continue
+                if self._is_macho_binary(file_path):
+                    binaries.append(self._get_binary_info(file_path, temp_dir, source_app=pkg_name))
+
+    def _extract_from_archive(self, archive_path: str) -> list[dict[str, Any]]:
         """
         Extract binaries from various archive formats (ZIP, TAR, etc.).
 
@@ -255,7 +266,7 @@ class BinaryExtractor:
                     text=True,
                     timeout=120
                 )
-            elif file_name.endswith('.tar.gz') or file_name.endswith('.tgz'):
+            elif file_name.endswith(('.tar.gz', '.tgz')):
                 # Tar gzip
                 result = subprocess.run(
                     ['tar', '-xzf', archive_path, '-C', temp_dir],
@@ -299,13 +310,15 @@ class BinaryExtractor:
             binaries.extend(self._scan_directory(temp_dir, source_app=archive_name))
 
         except subprocess.TimeoutExpired:
-            logger.error("Archive extraction timed out")
-        except Exception as e:
-            logger.error(f"Error extracting from archive: {e}")
+            logger.exception("Archive extraction timed out")
+        except Exception:
+            logger.exception("Error extracting from archive")
 
         return binaries
 
-    def _scan_app_bundle(self, app_path: str, copy_to_temp: Optional[str] = None, source_package: Optional[str] = None) -> List[Dict[str, Any]]:
+    def _scan_app_bundle(
+        self, app_path: str, copy_to_temp: Optional[str] = None, source_package: Optional[str] = None
+    ) -> list[dict[str, Any]]:
         """
         Scan an application bundle for Mach-O binaries.
 
@@ -329,7 +342,9 @@ class BinaryExtractor:
         if not os.path.exists(contents_path):
             logger.warning(f"App bundle {app_bundle_name} has no Contents directory")
             # Still scan the app bundle root in case it's an unusual structure
-            binaries.extend(self._scan_directory(app_path, source_app=source_name, app_bundle=app_bundle_name, copy_to_temp=copy_to_temp))
+            binaries.extend(self._scan_directory(
+                app_path, source_app=source_name, app_bundle=app_bundle_name, copy_to_temp=copy_to_temp
+            ))
             return binaries
 
         # Get all subdirectories within Contents
@@ -342,7 +357,9 @@ class BinaryExtractor:
 
             if search_paths:
                 dir_names = [os.path.basename(p) for p in search_paths]
-                logger.info(f"Scanning {len(search_paths)} directories in {app_bundle_name}/Contents: {', '.join(dir_names)}")
+                logger.info(
+                    f"Scanning {len(search_paths)} directories in {app_bundle_name}/Contents: {', '.join(dir_names)}"
+                )
             else:
                 logger.debug(f"No subdirectories found in {app_bundle_name}/Contents, scanning entire Contents")
                 # If no subdirectories, scan Contents itself
@@ -355,11 +372,16 @@ class BinaryExtractor:
         # Scan each discovered directory for binaries
         for search_path in search_paths:
             logger.debug(f"Scanning directory: {os.path.relpath(search_path, app_path)}")
-            binaries.extend(self._scan_directory(search_path, source_app=source_name, app_bundle=app_bundle_name, copy_to_temp=copy_to_temp))
+            binaries.extend(self._scan_directory(
+                search_path, source_app=source_name, app_bundle=app_bundle_name, copy_to_temp=copy_to_temp
+            ))
 
         return binaries
 
-    def _scan_directory(self, directory: str, source_app: Optional[str] = None, app_bundle: Optional[str] = None, copy_to_temp: Optional[str] = None) -> List[Dict[str, Any]]:
+    def _scan_directory(
+        self, directory: str, source_app: Optional[str] = None, app_bundle: Optional[str] = None,
+        copy_to_temp: Optional[str] = None
+    ) -> list[dict[str, Any]]:
         """
         Recursively scan a directory for Mach-O binaries.
 
@@ -399,14 +421,18 @@ class BinaryExtractor:
                         binaries.append(binary_info)
 
             if files_checked > 0:
-                logger.debug(f"Scanned {files_checked} files in {os.path.basename(directory)}, found {len(binaries)} Mach-O binaries (skipped {files_skipped_symlink} symlinks)")
+                logger.debug(
+                    f"Scanned {files_checked} files in {os.path.basename(directory)}, "
+                    f"found {len(binaries)} Mach-O binaries (skipped {files_skipped_symlink} symlinks)"
+                )
 
-        except Exception as e:
-            logger.error(f"Error scanning directory {directory}: {e}")
+        except Exception:
+            logger.exception(f"Error scanning directory {directory}")
 
         return binaries
 
-    def _is_macho_binary(self, file_path: str) -> bool:
+    @staticmethod
+    def _is_macho_binary(file_path: str) -> bool:
         """
         Check if a file is a Mach-O binary.
 
@@ -447,7 +473,8 @@ class BinaryExtractor:
             logger.debug(f"Error checking file type for {file_path}: {e}")
             return False
 
-    def _get_binary_filetype(self, file_path: str) -> Optional[str]:
+    @staticmethod
+    def _get_binary_filetype(file_path: str) -> Optional[str]:
         """
         Get the Mach-O filetype using otool.
 
@@ -496,7 +523,10 @@ class BinaryExtractor:
             logger.debug(f"Error getting filetype with otool for {file_path}: {e}")
             return None
 
-    def _get_binary_info(self, binary_path: str, base_path: str, source_app: Optional[str] = None, app_bundle: Optional[str] = None, copy_to_temp: Optional[str] = None) -> Dict[str, Any]:
+    def _get_binary_info(
+        self, binary_path: str, base_path: str, source_app: Optional[str] = None,
+        app_bundle: Optional[str] = None, copy_to_temp: Optional[str] = None
+    ) -> dict[str, Any]:
         """
         Get detailed information about a binary.
 
@@ -546,7 +576,10 @@ class BinaryExtractor:
             # Get Mach-O filetype (EXECUTE, DYLIB, BUNDLE, etc.) using otool
             filetype = self._get_binary_filetype(actual_path)
 
-            logger.debug(f"Binary info for {os.path.basename(binary_path)}: source_app={source_app}, app_bundle={app_bundle}, filetype={filetype}")
+            logger.debug(
+                f"Binary info for {os.path.basename(binary_path)}: "
+                f"source_app={source_app}, app_bundle={app_bundle}, filetype={filetype}"
+            )
 
             return {
                 'path': actual_path,

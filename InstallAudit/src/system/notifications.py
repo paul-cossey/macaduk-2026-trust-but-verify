@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import logging
 from datetime import datetime
+from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -17,11 +18,12 @@ logger = logging.getLogger(__name__)
 class NotificationChecker:
     """Handles notification database checks and monitoring."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         """Initialize NotificationChecker."""
         pass
 
-    def _get_console_user(self):
+    @staticmethod
+    def _get_console_user() -> Optional[str]:
         """Get the current console user"""
         try:
             result = subprocess.run(
@@ -34,7 +36,7 @@ class NotificationChecker:
         except subprocess.CalledProcessError:
             return None
 
-    def _get_notification_db_path(self):
+    def _get_notification_db_path(self) -> Optional[str]:
         """Get the path to the notifications database for the current user"""
         try:
             current_user = self._get_console_user()
@@ -82,11 +84,12 @@ class NotificationChecker:
             logger.warning("No valid notification database found")
             return None
 
-        except Exception as e:
-            logger.error(f"Error getting notification database path: {e}")
+        except Exception:
+            logger.exception("Error getting notification database path")
             return None
 
-    def _get_notification_data(self, bundle_id, db_path):
+    @staticmethod
+    def _get_notification_data(bundle_id: str, db_path: Optional[str]) -> tuple[int, str, str]:
         """Get detailed notification data for an application."""
         try:
             if not db_path:
@@ -106,80 +109,7 @@ class NotificationChecker:
                 conn.close()
                 return 0, "Never", "Inactive"
 
-            app_id = app_row[0]
-
-            # Query the record table with enhanced metrics
-            query = """
-            SELECT
-                COUNT(DISTINCT rec_id) as count,
-                MAX(CASE
-                    WHEN delivered_date > 0 THEN delivered_date
-                    WHEN request_date > 0 THEN request_date
-                    ELSE NULL
-                END) as last_date,
-                SUM(CASE WHEN presented = 1 THEN 1 ELSE 0 END)
-                    as presented_count,
-                COUNT(
-                    CASE WHEN delivered_date IS NOT NULL THEN 1 END
-                ) as delivered_count
-            FROM record
-            WHERE app_id = ?
-            """
-
-            cursor.execute(query, (app_id,))
-            result = cursor.fetchone()
-
-            if result:
-                count, last_date, presented_count, delivered_count = result
-
-                # Handle null values from SQL queries
-                count = count or 0
-                presented_count = presented_count or 0
-                delivered_count = delivered_count or 0
-
-                # Handle timestamp conversion
-                if last_date:
-                    try:
-                        # Convert Cocoa timestamp (seconds since 2001)
-                        cocoa_timestamp = last_date + 978307200
-                        dt = datetime.fromtimestamp(cocoa_timestamp)
-                        last_sent = dt.strftime('%Y-%m-%d %H:%M:%S')
-                    except (ValueError, OSError):
-                        try:
-                            # Try as Unix timestamp
-                            dt = datetime.fromtimestamp(last_date)
-                            last_sent = dt.strftime('%Y-%m-%d %H:%M:%S')
-                        except (ValueError, OSError):
-                            last_sent = "Invalid Date"
-                else:
-                    last_sent = "Never"
-
-                # Check additional tables for status
-                cursor.execute(
-                    "SELECT list FROM delivered WHERE app_id = ?",
-                    (app_id,)
-                )
-                has_delivered = cursor.fetchone() is not None
-
-                cursor.execute(
-                    "SELECT list FROM displayed WHERE app_id = ?",
-                    (app_id,)
-                )
-                has_displayed = cursor.fetchone() is not None
-
-                # Determine detailed status
-                if presented_count > 0 or has_displayed:
-                    status = "Active"
-                elif delivered_count > 0 or has_delivered:
-                    status = "Pending"
-                else:
-                    status = "Inactive"
-
-            else:
-                count = 0
-                last_sent = "Never"
-                status = "Inactive"
-
+            count, last_sent, status = NotificationChecker._read_app_notification_stats(cursor, app_row[0])
             conn.close()
             return count, last_sent, status
 
@@ -191,13 +121,97 @@ class NotificationChecker:
                 pass
             else:
                 # Log other unexpected errors
-                logging.error(f"Error querying notifications for {bundle_id}: {e}")
+                logger.exception(f"Error querying notifications for {bundle_id}")
 
             if 'conn' in locals():
                 conn.close()
             return 0, "Never", "Authorization Denied" if "authorization denied" in error_msg else "Error"
 
-    def _check_notifications_db(self):
+    @staticmethod
+    def _read_app_notification_stats(cursor: sqlite3.Cursor, app_id: int) -> tuple[int, str, str]:
+        """Read an app's notification count, last-sent date and status from the notifications database.
+
+        Args:
+            cursor: Cursor on the notifications database
+            app_id: The app's id in the app table
+
+        Returns:
+            tuple: (notification count, last sent date text, status)
+        """
+        # Query the record table with enhanced metrics
+        query = """
+        SELECT
+            COUNT(DISTINCT rec_id) as count,
+            MAX(CASE
+                WHEN delivered_date > 0 THEN delivered_date
+                WHEN request_date > 0 THEN request_date
+                ELSE NULL
+            END) as last_date,
+            SUM(CASE WHEN presented = 1 THEN 1 ELSE 0 END)
+                as presented_count,
+            COUNT(
+                CASE WHEN delivered_date IS NOT NULL THEN 1 END
+            ) as delivered_count
+        FROM record
+        WHERE app_id = ?
+        """
+
+        cursor.execute(query, (app_id,))
+        result = cursor.fetchone()
+
+        if not result:
+            return 0, "Never", "Inactive"
+
+        count, last_date, presented_count, delivered_count = result
+
+        # Handle null values from SQL queries
+        count = count or 0
+        presented_count = presented_count or 0
+        delivered_count = delivered_count or 0
+
+        # Check additional tables for status
+        cursor.execute(
+            "SELECT list FROM delivered WHERE app_id = ?",
+            (app_id,)
+        )
+        has_delivered = cursor.fetchone() is not None
+
+        cursor.execute(
+            "SELECT list FROM displayed WHERE app_id = ?",
+            (app_id,)
+        )
+        has_displayed = cursor.fetchone() is not None
+
+        # Determine detailed status
+        if presented_count > 0 or has_displayed:
+            status = "Active"
+        elif delivered_count > 0 or has_delivered:
+            status = "Pending"
+        else:
+            status = "Inactive"
+
+        return count, NotificationChecker._format_last_sent(last_date), status
+
+    @staticmethod
+    def _format_last_sent(last_date: Optional[float]) -> str:
+        """Format a notification timestamp (Cocoa seconds since 2001, else Unix) as text."""
+        if not last_date:
+            return "Never"
+
+        try:
+            # Convert Cocoa timestamp (seconds since 2001)
+            cocoa_timestamp = last_date + 978307200
+            return datetime.fromtimestamp(cocoa_timestamp).strftime('%Y-%m-%d %H:%M:%S')
+        except (ValueError, OSError):
+            pass
+
+        try:
+            # Try as Unix timestamp
+            return datetime.fromtimestamp(last_date).strftime('%Y-%m-%d %H:%M:%S')
+        except (ValueError, OSError):
+            return "Invalid Date"
+
+    def _check_notifications_db(self) -> list[dict[str, Any]]:
         """Get current notification database entries with enhanced details"""
         try:
             current_user = self._get_console_user()
@@ -246,7 +260,8 @@ class NotificationChecker:
 
             # Check if we have a lot of authorization denied errors (common in macOS 26+)
             auth_denied_count = status_counts.get("Authorization Denied", 0)
-            if auth_denied_count > 50:  # Arbitrary threshold
+            # Arbitrary threshold
+            if auth_denied_count > 50:
                 print(f"\n⚠️  Note: {auth_denied_count} authorization denied errors detected.")
                 print("   This is normal behavior on macOS 26+ due to enhanced security restrictions.")
                 print("   Notification database comparison may be limited but functionality will continue.")
@@ -254,11 +269,12 @@ class NotificationChecker:
             return notifications
 
         except Exception as e:
-            logger.error(f"Error checking notifications database: {e}")
+            logger.exception("Error checking notifications database")
             print(f"Note: Error checking notifications database: {e}")
             return []
 
-    def _get_installed_apps(self):
+    @staticmethod
+    def _get_installed_apps() -> dict[str, dict[str, Any]]:
         """Get list of installed applications with their bundle IDs"""
         apps = {}
         app_dirs = [
@@ -277,62 +293,80 @@ class NotificationChecker:
                     continue
 
                 for ext in [".app", ".appex"]:
-                    # First check the main directories
-                    cmd = [
-                        "find",
-                        app_dir,
-                        "-name",
-                        f"*{ext}",
-                        "-maxdepth",
-                        "5"
-                    ]
-                    result = subprocess.run(
-                        cmd,
-                        capture_output=True,
-                        text=True
-                    )
-
-                    for app_path in result.stdout.splitlines():
-                        if app_path:
-                            # Get bundle ID for the app
-                            bundle_cmd = [
-                                "mdls",
-                                "-name",
-                                "kMDItemCFBundleIdentifier",
-                                "-raw",
-                                app_path
-                            ]
-                            bundle_result = subprocess.run(
-                                bundle_cmd,
-                                capture_output=True,
-                                text=True
-                            )
-                            bundle_id = bundle_result.stdout.strip()
-
-                            if bundle_id and bundle_id != "(null)":
-                                base_name = os.path.basename(app_path)
-                                app_name = base_name.replace(ext, "")
-                                is_helper = any(
-                                    x in app_path.lower()
-                                    for x in ["helper", "agent", "daemon"]
-                                )
-                                is_system = app_path.startswith("/System")
-
-                                # Only update if we don't have this bundle_id
-                                # or if this is a non-helper version
-                                if bundle_id not in apps or (
-                                    not is_helper
-                                    and apps[bundle_id].get("is_helper", False)
-                                ):
-                                    apps[bundle_id] = {
-                                        "name": app_name,
-                                        "path": app_path,
-                                        "is_helper": is_helper,
-                                        "is_system": is_system
-                                    }
+                    for app_path in NotificationChecker._find_app_paths(app_dir, ext):
+                        NotificationChecker._register_app(apps, app_path, ext)
 
             return apps
 
-        except Exception as e:
-            logger.error(f"Error getting installed apps: {e}")
+        except Exception:
+            logger.exception("Error getting installed apps")
             return {}
+
+    @staticmethod
+    def _find_app_paths(app_dir: str, ext: str) -> list[str]:
+        """List the bundles with the given extension up to five levels below app_dir."""
+        cmd = [
+            "find",
+            app_dir,
+            "-name",
+            f"*{ext}",
+            "-maxdepth",
+            "5"
+        ]
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True
+        )
+        return [app_path for app_path in result.stdout.splitlines() if app_path]
+
+    @staticmethod
+    def _register_app(apps: dict[str, dict[str, Any]], app_path: str, ext: str) -> None:
+        """Add the app at app_path to apps, keyed by its bundle ID.
+
+        An existing entry is only replaced when it is a helper and this one is not.
+
+        Args:
+            apps: Installed apps found so far
+            app_path: Path to the .app or .appex bundle
+            ext: The bundle's extension, removed from its name
+        """
+        # Get bundle ID for the app
+        bundle_cmd = [
+            "mdls",
+            "-name",
+            "kMDItemCFBundleIdentifier",
+            "-raw",
+            app_path
+        ]
+        bundle_result = subprocess.run(
+            bundle_cmd,
+            capture_output=True,
+            text=True
+        )
+        bundle_id = bundle_result.stdout.strip()
+
+        if not bundle_id or bundle_id == "(null)":
+            return
+
+        base_name = os.path.basename(app_path)
+        app_name = base_name.replace(ext, "")
+        is_helper = any(
+            x in app_path.lower()
+            for x in ["helper", "agent", "daemon"]
+        )
+        is_system = app_path.startswith("/System")
+
+        # Only update if we don't have this bundle_id
+        # or if this is a non-helper version
+        if bundle_id not in apps or (
+            not is_helper
+            and apps[bundle_id].get("is_helper", False)
+        ):
+            apps[bundle_id] = {
+                "name": app_name,
+                "path": app_path,
+                "is_helper": is_helper,
+                "is_system": is_system
+            }
+

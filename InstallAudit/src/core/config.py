@@ -4,6 +4,8 @@
 Configuration dictionaries and constants for InstallAudit.
 """
 
+from typing import Optional
+
 # Default log lookback period (in minutes)
 # This controls how far back to search in unified logs
 DEFAULT_LOG_LOOKBACK_MINUTES = 20
@@ -95,7 +97,8 @@ security_tools = {
             "--level", "debug",
             "--predicate", RANSOMWHERE_PREDICATE
         ],
-        "type": "stream"  # Stream only - captures full details in real-time
+        # Stream only - captures full details in real-time
+        "type": "stream"
     },
     "oversight": {
         "command": [
@@ -187,7 +190,7 @@ report_config = {
 }
 
 
-def update_log_lookback_period(minutes):
+def update_log_lookback_period(minutes: int) -> None:
     """
     Update the log lookback period for all security tools.
 
@@ -197,25 +200,20 @@ def update_log_lookback_period(minutes):
     global DEFAULT_LOG_LOOKBACK_MINUTES
     DEFAULT_LOG_LOOKBACK_MINUTES = minutes
 
-    # Update BlockBlock
-    if "blockblock" in security_tools and "command" in security_tools["blockblock"]:
-        cmd = security_tools["blockblock"]["command"]
-        for i, item in enumerate(cmd):
-            if item == "--last" and i + 1 < len(cmd):
-                cmd[i + 1] = f"{minutes}m"
+    # Note: RansomWhere v1.9.0+ uses streaming and doesn't have --last parameter, so it isn't updated here.
+    # Below 1.9.0, configure_ransomwhere_for_version sets a --last command with the lookback at that time;
+    # it isn't refreshed by this function.
 
-    # Note: RansomWhere v1.9.0+ uses streaming and doesn't have --last parameter
-    # For older versions (<1.9.0), we would need to update if using log show instead of stream
-
-    # Update XProtect
-    if "xprotect" in security_tools and "command" in security_tools["xprotect"]:
-        cmd = security_tools["xprotect"]["command"]
-        for i, item in enumerate(cmd):
-            if item == "--last" and i + 1 < len(cmd):
-                cmd[i + 1] = f"{minutes}m"
+    # Update BlockBlock and XProtect
+    for tool in ("blockblock", "xprotect"):
+        if tool in security_tools and "command" in security_tools[tool]:
+            cmd = security_tools[tool]["command"]
+            for i, item in enumerate(cmd):
+                if item == "--last" and i + 1 < len(cmd):
+                    cmd[i + 1] = f"{minutes}m"
 
 
-def prompt_log_lookback_period():
+def prompt_log_lookback_period() -> int:
     """
     Prompt the user to set the log lookback period.
 
@@ -251,7 +249,8 @@ def prompt_log_lookback_period():
                 print("❌ Please enter a positive number of minutes")
                 continue
 
-            if minutes > 720:  # 12 hours
+            # 12 hours
+            if minutes > 720:
                 confirm = input(f"⚠️  {minutes} minutes is quite long. Continue? (y/n): ").strip().lower()
                 if confirm != 'y':
                     continue
@@ -265,7 +264,7 @@ def prompt_log_lookback_period():
             return DEFAULT_LOG_LOOKBACK_MINUTES
 
 
-def configure_ransomwhere_for_version(version_string):
+def configure_ransomwhere_for_version(version_string: Optional[str]) -> None:
     """
     Configure RansomWhere command based on detected version.
     v1.9.0+ uses streaming with unified log (stream-only for full detail).
@@ -311,7 +310,8 @@ def configure_ransomwhere_for_version(version_string):
                 "--style", "syslog",
                 "--last", f"{DEFAULT_LOG_LOOKBACK_MINUTES}m"
             ]
-            security_tools["ransomwhere"]["type"] = "historical"  # Not streaming
+            # Not streaming
+            security_tools["ransomwhere"]["type"] = "historical"
 
     except (ValueError, AttributeError, IndexError):
         # If version parsing fails, use default (new streaming method)

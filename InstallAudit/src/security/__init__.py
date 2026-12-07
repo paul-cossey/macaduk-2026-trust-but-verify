@@ -7,5 +7,9 @@ from .tool_manager import SecurityToolManager
 from .event_processor import SecurityEventProcessor
 from .knockknock_scanner import KnockKnockScanner
 from .threatlabs_scanner import ThreatLabsScanner
+from .taskexplorer_scanner import TaskExplorerScanner
 
-__all__ = ['SecurityMonitoring', 'SecurityToolManager', 'SecurityEventProcessor', 'KnockKnockScanner', 'ThreatLabsScanner']
+__all__ = [
+    'SecurityMonitoring', 'SecurityToolManager', 'SecurityEventProcessor', 'KnockKnockScanner', 'ThreatLabsScanner',
+    'TaskExplorerScanner',
+]

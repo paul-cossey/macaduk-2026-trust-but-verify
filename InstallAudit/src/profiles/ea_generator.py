@@ -9,6 +9,7 @@ Generates Extension Attribute scripts based on Munki catalog item analysis.
 import os
 import logging
 from datetime import datetime
+from typing import Any, Optional
 from ..core.config_manager import get_config
 
 logger = logging.getLogger(__name__)
@@ -20,7 +21,7 @@ class ExtensionAttributeGenerator:
     # Constants
     APPLICATIONS_PATH = '/Applications/'
 
-    def __init__(self):
+    def __init__(self) -> None:
         """Initialize ExtensionAttributeGenerator."""
         # Get current year for license header
         current_year = datetime.now().year
@@ -65,7 +66,7 @@ class ExtensionAttributeGenerator:
             # No license header when disabled
             self.license_header = "#!/bin/bash"
 
-    def analyze_catalog_item(self, catalog_item):
+    def analyze_catalog_item(self, catalog_item: dict[str, Any]) -> dict[str, Any]:
         """
         Analyze a catalog item to determine if an extension attribute is needed.
 
@@ -91,44 +92,14 @@ class ExtensionAttributeGenerator:
 
         # Check each item in installs array
         for idx, install_item in enumerate(installs_array, 1):
-            item_type = install_item.get('type', '')
-            path = install_item.get('path', '')
-            version_key = install_item.get('version_comparison_key', 'CFBundleShortVersionString')
-
             # Check if this is a valid installs item (CFBundleShortVersionString in /Applications/)
-            if (version_key == 'CFBundleShortVersionString'
-                    and item_type == 'application'
-                    and path.startswith(self.APPLICATIONS_PATH)):
+            if self._is_valid_installs_item(install_item):
                 has_valid_installs = True
 
-            # Rule 1: CFBundleVersion in Applications folder
-            if (version_key == 'CFBundleVersion'
-                    and item_type == 'application'
-                    and path.startswith(self.APPLICATIONS_PATH)):
+            option = self._installs_option(idx, install_item)
+            if option:
                 analysis['needed'] = True
-                analysis['options'].append({
-                    'type': 'installs_cfbundleversion',
-                    'index': idx,
-                    'path': path,
-                    'version_key': version_key,
-                    'item_type': item_type,
-                    'bundle_id': install_item.get('CFBundleIdentifier', 'Unknown'),
-                    'name': install_item.get('CFBundleName', os.path.basename(path))
-                })
-
-            # Rule 2: Application/Binary/Plugin NOT in Applications folder
-            elif not path.startswith(self.APPLICATIONS_PATH):
-                if item_type in ['application', 'bundle', 'plugin']:
-                    analysis['needed'] = True
-                    analysis['options'].append({
-                        'type': 'installs_non_applications',
-                        'index': idx,
-                        'path': path,
-                        'version_key': version_key,
-                        'item_type': item_type,
-                        'bundle_id': install_item.get('CFBundleIdentifier', 'Unknown'),
-                        'name': install_item.get('CFBundleName', os.path.basename(path))
-                    })
+                analysis['options'].append(option)
 
         # Rule 3: Check for pkg receipts ONLY if there are no valid installs items
         # If there's a valid CFBundleShortVersionString installs item in /Applications/,
@@ -146,20 +117,65 @@ class ExtensionAttributeGenerator:
 
         # Set reason based on findings
         if analysis['needed']:
-            if len(analysis['options']) == 1:
-                option = analysis['options'][0]
-                if option['type'] == 'installs_cfbundleversion':
-                    analysis['reason'] = f"Application uses CFBundleVersion for comparison: {option['path']}"
-                elif option['type'] == 'installs_non_applications':
-                    analysis['reason'] = f"{option['item_type'].capitalize()} not in /Applications: {option['path']}"
-                elif option['type'] == 'receipt':
-                    analysis['reason'] = f"Package receipt available: {option['package_id']}"
-            else:
-                analysis['reason'] = f"Multiple options available ({len(analysis['options'])} items)"
+            analysis['reason'] = self._analysis_reason(analysis['options'])
 
         return analysis
 
-    def prompt_user_selection(self, options):
+    def _is_valid_installs_item(self, install_item: dict[str, Any]) -> bool:
+        """Check if the item can be read directly: an app in /Applications compared on CFBundleShortVersionString."""
+        version_key = install_item.get('version_comparison_key', 'CFBundleShortVersionString')
+        return (version_key == 'CFBundleShortVersionString'
+                and install_item.get('type', '') == 'application'
+                and install_item.get('path', '').startswith(self.APPLICATIONS_PATH))
+
+    def _installs_option(self, idx: int, install_item: dict[str, Any]) -> Optional[dict[str, Any]]:
+        """Return the EA option for an installs item that can't be read directly, else None.
+
+        Args:
+            idx: 1-based position of the item in the installs array
+            install_item: The installs array entry
+        """
+        item_type = install_item.get('type', '')
+        path = install_item.get('path', '')
+        version_key = install_item.get('version_comparison_key', 'CFBundleShortVersionString')
+        in_applications = path.startswith(self.APPLICATIONS_PATH)
+
+        if version_key == 'CFBundleVersion' and item_type == 'application' and in_applications:
+            # Rule 1: CFBundleVersion in Applications folder
+            option_type = 'installs_cfbundleversion'
+        elif not in_applications and item_type in ['application', 'bundle', 'plugin']:
+            # Rule 2: application/bundle/plugin outside /Applications
+            option_type = 'installs_non_applications'
+        else:
+            return None
+
+        return {
+            'type': option_type,
+            'index': idx,
+            'path': path,
+            'version_key': version_key,
+            'item_type': item_type,
+            'bundle_id': install_item.get('CFBundleIdentifier', 'Unknown'),
+            'name': install_item.get('CFBundleName', os.path.basename(path))
+        }
+
+    @staticmethod
+    def _analysis_reason(options: list[dict[str, Any]]) -> str:
+        """Describe why an extension attribute is needed."""
+        if len(options) != 1:
+            return f"Multiple options available ({len(options)} items)"
+
+        option = options[0]
+        if option['type'] == 'installs_cfbundleversion':
+            return f"Application uses CFBundleVersion for comparison: {option['path']}"
+        if option['type'] == 'installs_non_applications':
+            return f"{option['item_type'].capitalize()} not in /Applications: {option['path']}"
+        if option['type'] == 'receipt':
+            return f"Package receipt available: {option['package_id']}"
+        return ''
+
+    @staticmethod
+    def prompt_user_selection(options: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
         """
         Prompt user to select which item to use for the extension attribute.
 
@@ -198,7 +214,9 @@ class ExtensionAttributeGenerator:
                 print("\n❌ Invalid input")
                 return None
 
-    def generate_plist_ea_script(self, path, version_key, munki_name, output_dir):
+    def generate_plist_ea_script(
+        self, path: str, version_key: str, munki_name: str, output_dir: str
+    ) -> Optional[str]:
         """
         Generate an extension attribute script for reading plist values.
 
@@ -213,7 +231,7 @@ class ExtensionAttributeGenerator:
         """
         try:
             # Determine if path needs Info.plist appended
-            if path.endswith('.app') or path.endswith('.plugin') or path.endswith('.vst3') or path.endswith('.aaxplugin'):
+            if path.endswith(('.app', '.plugin', '.vst3', '.aaxplugin')):
                 info_plist_path = f"{path}/Contents/Info.plist"
             else:
                 info_plist_path = path
@@ -232,7 +250,7 @@ class ExtensionAttributeGenerator:
 infoPlistPath="{info_plist_path}"
 versionKey="{version_key}"
 
-if [ -f "${{infoPlistPath}}" ]
+if [[ -f "${{infoPlistPath}}" ]]
 then
     appVersion=$(/usr/bin/defaults read "${{infoPlistPath}}" "${{versionKey}}")
     /bin/echo "<result>${{appVersion}}</result>"
@@ -249,7 +267,8 @@ fi
 
             # Set proper permissions and ownership
             from ..utils.file_helpers import FileHelpers
-            FileHelpers.set_file_permissions(output_path)  # Full access, allows deletion without password
+            # Full access, allows deletion without password
+            FileHelpers.set_file_permissions(output_path)
 
             logger.info(f"Generated plist EA script: {output_path}")
             print(f"✅ Generated Extension Attribute script: {filename}")
@@ -257,11 +276,11 @@ fi
             return output_path
 
         except Exception as e:
-            logger.error(f"Error generating plist EA script: {e}")
+            logger.exception("Error generating plist EA script")
             print(f"❌ Error generating Extension Attribute script: {e}")
             return None
 
-    def generate_receipt_ea_script(self, package_id, munki_name, output_dir):
+    def generate_receipt_ea_script(self, package_id: str, munki_name: str, output_dir: str) -> Optional[str]:
         """
         Generate an extension attribute script for reading pkg receipt versions.
 
@@ -289,7 +308,9 @@ pkgID="{package_id}"
 
 if /usr/sbin/pkgutil --pkgs | /usr/bin/grep -E "${{pkgID}}"
 then
-    pkgVersion=$(/usr/sbin/pkgutil --pkg-info-plist "${{pkgID}}" | /usr/bin/plutil -extract pkg-version xml1 - -o - | /usr/bin/xmllint --xpath "//string/text()" -)
+    pkgVersion=$(/usr/sbin/pkgutil --pkg-info-plist "${{pkgID}}" | \\
+        /usr/bin/plutil -extract pkg-version xml1 - -o - | \\
+        /usr/bin/xmllint --xpath "//string/text()" -)
     /bin/echo "<result>${{pkgVersion}}</result>"
 else
     /bin/echo "<result></result>"
@@ -304,7 +325,8 @@ fi
 
             # Set proper permissions and ownership
             from ..utils.file_helpers import FileHelpers
-            FileHelpers.set_file_permissions(output_path)  # Full access, allows deletion without password
+            # Full access, allows deletion without password
+            FileHelpers.set_file_permissions(output_path)
 
             logger.info(f"Generated receipt EA script: {output_path}")
             print(f"✅ Generated Extension Attribute script: {filename}")
@@ -312,11 +334,13 @@ fi
             return output_path
 
         except Exception as e:
-            logger.error(f"Error generating receipt EA script: {e}")
+            logger.exception("Error generating receipt EA script")
             print(f"❌ Error generating Extension Attribute script: {e}")
             return None
 
-    def generate_extension_attribute(self, catalog_item, munki_name, output_dir):
+    def generate_extension_attribute(
+        self, catalog_item: dict[str, Any], munki_name: str, output_dir: str
+    ) -> dict[str, Any]:
         """
         Analyze catalog item and generate extension attribute script if needed.
 

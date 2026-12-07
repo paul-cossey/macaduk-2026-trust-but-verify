@@ -21,13 +21,13 @@ from pathlib import Path
 # Add src to path before importing local modules
 sys.path.insert(0, str(Path(__file__).parent))
 
-from src.core.config_manager import get_config  # noqa: E402
+from src.core.config_manager import ConfigManager, get_config  # noqa: E402
 
 # Constants
 BLANK_DISPLAY = "(blank)"
 
 
-def _configure_api_keys(config):
+def _configure_api_keys(config: ConfigManager) -> None:
     """Configure API keys for VirusTotal and ThreatLabs."""
     print("\n--- API Keys ---")
     print()
@@ -47,7 +47,7 @@ def _configure_api_keys(config):
         print("✅ ThreatLabs API key updated")
 
 
-def _print_feature_note(key):
+def _print_feature_note(key: str) -> None:
     """Print special notes for specific features."""
     if key == 'auto_create_profiles':
         print()
@@ -69,7 +69,7 @@ def _print_feature_note(key):
         print()
 
 
-def _configure_single_feature(config, key, description, current):
+def _configure_single_feature(config: ConfigManager, key: str, description: str, current: bool) -> None:
     """Configure a single feature toggle."""
     current_str = "yes" if current else "no"
     _print_feature_note(key)
@@ -84,7 +84,7 @@ def _configure_single_feature(config, key, description, current):
         print(f"✅ {description}: disabled")
 
 
-def _configure_features(config):
+def _configure_features(config: ConfigManager) -> None:
     """Configure feature toggles."""
     print("\n--- Features (yes/no) ---")
     print()
@@ -103,7 +103,7 @@ def _configure_features(config):
         _configure_single_feature(config, key, description, current)
 
 
-def _configure_ea_header(config):
+def _configure_ea_header(config: ConfigManager) -> None:
     """Configure custom EA header company name."""
     print("\n--- Custom Company Name for EA License ---")
     print()
@@ -119,7 +119,7 @@ def _configure_ea_header(config):
         print(f"✅ Company name updated to '{header_input}'")
 
 
-def _configure_defaults(config):
+def _configure_defaults(config: ConfigManager) -> None:
     """Configure default settings."""
     print("\n--- Default Settings ---")
     print()
@@ -204,7 +204,7 @@ def _configure_defaults(config):
         print(f"✅ Report title updated to '{title_input}'")
 
 
-def _configure_installation_method(config):
+def _configure_installation_method(config: ConfigManager) -> None:
     """Configure installation method."""
     print("\n--- Installation Method ---")
     print()
@@ -233,7 +233,7 @@ def _configure_installation_method(config):
         print(f"✅ Installation method updated to '{new_method}'")
 
 
-def interactive_config():
+def interactive_config() -> None:
     """Interactive configuration editor."""
     config = get_config()
 
@@ -251,14 +251,25 @@ def interactive_config():
 
     # Save configuration
     print("\n" + "=" * 60)
-    if config.save_config():
-        print(f"✅ Configuration saved to {config.config_path}")
-    else:
+    try:
+        _report_save(config.save_config(), f"Configuration saved to {config.config_path}")
+    finally:
+        # Closes the banner on the failure path too, where _report_save exits
+        print("=" * 60)
+
+
+def _report_save(saved: bool, message: str) -> None:
+    """Print message if the save worked; otherwise exit 1, so scripts see the failure.
+
+    save_config() has already printed why the save failed.
+    """
+    if not saved:
         print("❌ Failed to save configuration")
-    print("=" * 60)
+        sys.exit(1)
+    print(f"✅ {message}")
 
 
-def main():
+def main() -> None:
     """Main entry point."""
     parser = argparse.ArgumentParser(
         description='Manage InstallAudit configuration'
@@ -285,14 +296,12 @@ def main():
     # Handle actions
     if args.set_vt_key:
         config.set_virustotal_key(args.set_vt_key)
-        config.save_config()
-        print("✅ VirusTotal API key set")
+        _report_save(config.save_config(), "VirusTotal API key set")
         return
 
     if args.set_tl_key:
         config.set_threatlabs_key(args.set_tl_key)
-        config.save_config()
-        print("✅ ThreatLabs API key set")
+        _report_save(config.save_config(), "ThreatLabs API key set")
         return
 
     feature_map = {
@@ -305,14 +314,12 @@ def main():
 
     if args.enable:
         config.set('features', feature_map[args.enable], value=True)
-        config.save_config()
-        print(f"✅ Feature '{args.enable}' enabled")
+        _report_save(config.save_config(), f"Feature '{args.enable}' enabled")
         return
 
     if args.disable:
         config.set('features', feature_map[args.disable], value=False)
-        config.save_config()
-        print(f"✅ Feature '{args.disable}' disabled")
+        _report_save(config.save_config(), f"Feature '{args.disable}' disabled")
         return
 
     if args.edit:
@@ -333,7 +340,7 @@ def main():
     if not vt_key_in_config and not tl_key_in_config:
         # First-time setup - no keys in config file
         print("\n" + "=" * 60)
-        print("Welcome to Paul Cosseynfiguration!")
+        print("Welcome to InstallAudit Configuration!")
         print("=" * 60)
         print("\nNo API keys found in config file. Let's set up your configuration.")
         print("You can press Enter to skip any setting.\n")

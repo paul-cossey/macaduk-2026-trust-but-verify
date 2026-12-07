@@ -9,7 +9,9 @@ import platform
 import os
 import plistlib
 import logging
+from typing import Any, Optional
 
+from ..utils.local_model import LocalModel, current_console_user, get_local_model
 from .notifications import NotificationChecker
 from ..core.exceptions import SystemCheckError, ConfigurationError
 
@@ -25,13 +27,13 @@ class SystemChecker(NotificationChecker):
     INFO_PLIST = "Info.plist"
     UNKNOWN_VERSION = "Unknown Version"
 
-    def __init__(self):
+    def __init__(self) -> None:
         """Initialize SystemChecker with instance variables."""
-        self.initial_sysext = None
-        self.initial_btm = None
-        self.initial_notifications = None
+        self.initial_sysext: Optional[str] = None
+        self.initial_btm: Optional[str] = None
+        self.initial_notifications: Optional[list[dict[str, Any]]] = None
 
-    def _get_system_info(self):
+    def _get_system_info(self) -> dict[str, Any]:
         """Gather comprehensive system information"""
         try:
             print("\nGathering system information...")
@@ -97,6 +99,10 @@ class SystemChecker(NotificationChecker):
             serial_number = self._get_serial_number()
             print(f"- Serial number: {serial_number}")
 
+            # Get the on-device AI model used for the AI analysis and summaries (advisory: never blocks the checks)
+            ai_model_info = self._ai_model_info()
+            print(f"- AI model: {LocalModel.format_model_info(ai_model_info)}")
+
             # Get security tool versions
             security_tool_versions = self._get_security_tool_versions()
             print(f"- Security tools detected: {len(security_tool_versions)} tools")
@@ -118,15 +124,24 @@ class SystemChecker(NotificationChecker):
                 "model_identifier": model_identifier,
                 "system_type": system_type,
                 "serial_number": serial_number,
+                "ai_model": ai_model_info,
                 "security_tool_versions": security_tool_versions,
                 "xprotect_status": xprotect_status
             }
         except Exception as e:
-            logger.error(f"Error getting system info: {e}")
+            logger.exception("Error getting system info")
             print(f"❌ Error gathering system information: {e}")
             return {"error": str(e)}
 
-    def _run_system_checks(self):
+    @staticmethod
+    def _ai_model_info() -> dict[str, Optional[str]]:
+        """The on-device AI model's details; if looking them up fails, report it as unavailable instead."""
+        try:
+            return get_local_model(current_console_user()).get_model_info()
+        except Exception as e:
+            return {"unavailable_reason": f"could not check the on-device model ({str(e) or type(e).__name__})"}
+
+    def _run_system_checks(self) -> bool:
         try:
             print("\nRunning pre-installation system checks")
             print("=" * 60)
@@ -151,57 +166,59 @@ class SystemChecker(NotificationChecker):
             self.initial_btm = btm_result.stdout.strip()
 
             # Also capture initial launch daemon/agent files
-            def get_initial_launch_items():
-                """Get initial launch daemon and agent files"""
-                items = set()
-                try:
-                    # Check LaunchDaemons
-                    daemon_result = subprocess.run(["ls", "/Library/LaunchDaemons/"],
-                                                   capture_output=True, text=True)
-                    if daemon_result.returncode == 0:
-                        for item in daemon_result.stdout.strip().split('\n'):
-                            if item.endswith('.plist'):
-                                items.add(f"LaunchDaemon: {item}")
-
-                    # Check LaunchAgents
-                    agent_result = subprocess.run(["ls", "/Library/LaunchAgents/"],
-                                                  capture_output=True, text=True)
-                    if agent_result.returncode == 0:
-                        for item in agent_result.stdout.strip().split('\n'):
-                            if item.endswith('.plist'):
-                                items.add(f"LaunchAgent: {item}")
-                except Exception:
-                    pass
-                return items
-
-            self.initial_launch_items = get_initial_launch_items()
+            self.initial_launch_items = self._get_initial_launch_items()
             print("✅ Managed login items check completed")
 
             # Check notifications database
             print("Checking notifications database...")
 
-            # Get macOS version to set expectations
-            try:
-                # Use sw_vers to get accurate macOS version
-                os_ver = subprocess.check_output(["sw_vers", "-productVersion"], text=True).strip()
-                major_version = int(os_ver.split('.')[0]) if os_ver else 0
-
-                if major_version >= 26:
-                    print(f"   Running on macOS {os_ver} - authorization restrictions expected")
-
-            except (ValueError, IndexError, subprocess.CalledProcessError):
-                pass  # Continue without version warning if parsing fails
+            self._print_macos_26_notice()
 
             self.initial_notifications = self._check_notifications_db()
             print("✅ Notifications database check completed")
 
             return True
         except Exception as e:
-            logger.error(f"Error running system checks: {e}")
+            logger.exception("Error running system checks")
             print(f"❌ Error running system checks: {e}")
             return False
 
-    def _check_munki_status(self):
+    @staticmethod
+    def _get_initial_launch_items() -> set[str]:
+        """Get initial launch daemon and agent files"""
+        items = set()
+        try:
+            for directory, label in (("/Library/LaunchDaemons/", "LaunchDaemon"),
+                                     ("/Library/LaunchAgents/", "LaunchAgent")):
+                items.update(f"{label}: {name}" for name in SystemChecker._list_plist_files(directory))
+        except Exception:
+            pass
+        return items
+
+    @staticmethod
+    def _list_plist_files(directory: str) -> list[str]:
+        """List the .plist files in a directory (empty if ls fails)."""
+        result = subprocess.run(["ls", directory], capture_output=True, text=True)
+        if result.returncode != 0:
+            return []
+        return [item for item in result.stdout.strip().split('\n') if item.endswith('.plist')]
+
+    @staticmethod
+    def _print_macos_26_notice() -> None:
+        """Print a note on macOS 26+ that notification database access is restricted."""
+        try:
+            # Use sw_vers to get accurate macOS version
+            os_ver = subprocess.check_output(["sw_vers", "-productVersion"], text=True).strip()
+            major_version = int(os_ver.split('.')[0]) if os_ver else 0
+
+            if major_version >= 26:
+                print(f"   Running on macOS {os_ver} - authorization restrictions expected")
+
+        except (ValueError, IndexError, subprocess.CalledProcessError):
+            # Continue without version warning if parsing fails
+            pass
+
+    def _check_munki_status(self) -> bool:
         """Verify Munki service status and configuration"""
         try:
             # Check Munki service status
@@ -238,11 +255,11 @@ class SystemChecker(NotificationChecker):
                 raise ConfigurationError(f"Error reading Munki preferences: {e}")
 
             return True
-        except Exception as e:
-            logger.error(f"Munki status check failed: {e}")
+        except Exception:
+            logger.exception("Munki status check failed")
             return False
 
-    def _get_console_user(self):
+    def _get_console_user(self) -> str:
         """Get the current console user"""
         try:
             result = subprocess.run(
@@ -255,7 +272,7 @@ class SystemChecker(NotificationChecker):
         except subprocess.CalledProcessError:
             return "Unknown"
 
-    def _check_user_admin_status(self, username):
+    def _check_user_admin_status(self, username: Optional[str]) -> str:
         """Check if the specified user has admin privileges"""
         if not username or username == "Unknown":
             return "Unknown"
@@ -273,7 +290,7 @@ class SystemChecker(NotificationChecker):
         except subprocess.CalledProcessError:
             return "Unknown"
 
-    def _detect_system_type(self, provided_model_name=None):
+    def _detect_system_type(self, provided_model_name: Optional[str] = None) -> str:
         """Detect if system is running on actual hardware or a virtual machine"""
         try:
             # Check system_profiler for hardware information
@@ -283,57 +300,67 @@ class SystemChecker(NotificationChecker):
                 text=True
             )
 
-            if result.returncode == 0:
-                hardware_info = result.stdout.lower()
-                hardware_raw = result.stdout  # Keep original case for model extraction
-
-                # Extract hardware model from output or use provided model name
-                if provided_model_name:
-                    # Use the model name already extracted in the main method
-                    display_model = provided_model_name
-                else:
-                    # Extract model info for fallback
-                    model_identifier, model_name = self._extract_hardware_model(hardware_raw)
-                    display_model = model_name or model_identifier
-
-                # Check for common VM identifiers
-                vm_indicators = [
-                    "vmware",
-                    "virtualbox",
-                    "parallels",
-                    "qemu",
-                    "microsoft corporation",  # Hyper-V
-                    "innotek gmbh",          # VirtualBox
-                    "apple virtualization"   # Apple's virtualization framework
-                ]
-
-                for indicator in vm_indicators:
-                    if indicator in hardware_info:
-                        vm_type = f"Virtual Machine ({indicator.title()})"
-                        if display_model:
-                            vm_type += f" - {display_model}"
-
-                        # Print warning when VM is detected
-                        print("\n⚠️  WARNING: Virtual Machine Detected")
-                        print("   Some software may not install or work correctly on virtual machines.")
-                        print("   Malware often detects VMs and may remain dormant during testing.")
-                        print("   Consider testing on a dedicated physical test computer for more")
-                        print("   accurate results, especially when testing security software.\n")
-                        return vm_type
-
-                # If no VM indicators found, likely physical hardware
-                physical_type = "Physical Hardware"
-                if display_model:
-                    physical_type += f" - {display_model}"
-
-                return physical_type
-            else:
+            if result.returncode != 0:
                 return "Unknown"
+
+            # Extract hardware model from output or use provided model name
+            if provided_model_name:
+                # Use the model name already extracted in the main method
+                display_model = provided_model_name
+            else:
+                # Extract model info for fallback (keeping original case)
+                model_identifier, model_name = self._extract_hardware_model(result.stdout)
+                display_model = model_name or model_identifier
+
+            vm_type = self._detect_virtual_machine(result.stdout.lower(), display_model)
+            if vm_type:
+                return vm_type
+
+            # If no VM indicators found, likely physical hardware
+            physical_type = "Physical Hardware"
+            if display_model:
+                physical_type += f" - {display_model}"
+
+            return physical_type
 
         except subprocess.CalledProcessError:
             return "Unknown"
 
-    def _get_serial_number(self):
+    @staticmethod
+    def _detect_virtual_machine(hardware_info: str, display_model: Optional[str]) -> Optional[str]:
+        """Return the virtual machine type if the lower-cased hardware info has a VM indicator, else None.
+
+        Prints a warning when a VM is detected.
+        """
+        # Check for common VM identifiers
+        vm_indicators = [
+            "vmware",
+            "virtualbox",
+            "parallels",
+            "qemu",
+            "microsoft corporation",  # Hyper-V
+            "innotek gmbh",          # VirtualBox
+            # Apple's virtualization framework
+            "apple virtualization"
+        ]
+
+        for indicator in vm_indicators:
+            if indicator in hardware_info:
+                vm_type = f"Virtual Machine ({indicator.title()})"
+                if display_model:
+                    vm_type += f" - {display_model}"
+
+                # Print warning when VM is detected
+                print("\n⚠️  WARNING: Virtual Machine Detected")
+                print("   Some software may not install or work correctly on virtual machines.")
+                print("   Malware often detects VMs and may remain dormant during testing.")
+                print("   Consider testing on a dedicated physical test computer for more")
+                print("   accurate results, especially when testing security software.\n")
+                return vm_type
+
+        return None
+
+    def _get_serial_number(self) -> str:
         """Get the system serial number"""
         try:
             result = subprocess.run(
@@ -343,12 +370,9 @@ class SystemChecker(NotificationChecker):
             )
 
             if result.returncode == 0:
-                for line in result.stdout.split('\n'):
-                    if 'Serial Number' in line:
-                        # Extract serial number from line like "Serial Number (system): ABC123DEF456"
-                        parts = line.split(':')
-                        if len(parts) > 1:
-                            return parts[1].strip()
+                serial = self._serial_from_system_profiler(result.stdout)
+                if serial is not None:
+                    return serial
 
                 # Fallback method using ioreg
                 result = subprocess.run(
@@ -358,20 +382,38 @@ class SystemChecker(NotificationChecker):
                 )
 
                 if result.returncode == 0:
-                    for line in result.stdout.split('\n'):
-                        if 'IOPlatformSerialNumber' in line:
-                            # Extract from line like '"IOPlatformSerialNumber" = "ABC123DEF456"'
-                            parts = line.split('=')
-                            if len(parts) > 1:
-                                serial = parts[1].strip().strip('"')
-                                return serial
+                    serial = self._serial_from_ioreg(result.stdout)
+                    if serial is not None:
+                        return serial
 
             return "Unknown"
 
         except subprocess.CalledProcessError:
             return "Unknown"
 
-    def _get_security_tool_versions(self):
+    @staticmethod
+    def _serial_from_system_profiler(output: str) -> Optional[str]:
+        """Read the serial number from system_profiler output (None if there is no usable line)."""
+        for line in output.split('\n'):
+            if 'Serial Number' in line:
+                # Extract serial number from line like "Serial Number (system): ABC123DEF456"
+                parts = line.split(':')
+                if len(parts) > 1:
+                    return parts[1].strip()
+        return None
+
+    @staticmethod
+    def _serial_from_ioreg(output: str) -> Optional[str]:
+        """Read the serial number from ioreg output (None if there is no usable line)."""
+        for line in output.split('\n'):
+            if 'IOPlatformSerialNumber' in line:
+                # Extract from line like '"IOPlatformSerialNumber" = "ABC123DEF456"'
+                parts = line.split('=')
+                if len(parts) > 1:
+                    return parts[1].strip().strip('"')
+        return None
+
+    def _get_security_tool_versions(self) -> dict[str, str]:
         """Get version information for detected security tools"""
         security_tools = {}
 
@@ -413,6 +455,11 @@ class SystemChecker(NotificationChecker):
                 "app_path": "/Applications/KnockKnock.app",
                 "bundle_path": "/Library/Application Support/Objective-See/KnockKnock",
                 "process_name": "KnockKnock"
+            },
+            "TaskExplorer": {
+                "app_path": "/Applications/TaskExplorer.app",
+                "bundle_path": "/Library/Application Support/Objective-See/TaskExplorer",
+                "process_name": "TaskExplorer"
             }
         }
 
@@ -423,7 +470,7 @@ class SystemChecker(NotificationChecker):
 
         return security_tools
 
-    def _get_xprotect_version(self):
+    def _get_xprotect_version(self) -> str:
         """Get XProtect version using xprotect command."""
         try:
             result = subprocess.run(
@@ -448,7 +495,7 @@ class SystemChecker(NotificationChecker):
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
             return "System Component (Version check failed)"
 
-    def _get_ransomwhere_version(self, paths):
+    def _get_ransomwhere_version(self, paths: dict[str, str]) -> Optional[str]:
         """Get RansomWhere version from Info.plist."""
         # Check primary app location first
         app_path = paths.get("app_path")
@@ -471,7 +518,7 @@ class SystemChecker(NotificationChecker):
 
         return None
 
-    def _get_version_from_info_plist(self, app_path):
+    def _get_version_from_info_plist(self, app_path: str) -> Optional[str]:
         """Extract version from Info.plist in an app bundle."""
         info_plist_path = os.path.join(app_path, "Contents", self.INFO_PLIST)
         if os.path.exists(info_plist_path):
@@ -484,7 +531,7 @@ class SystemChecker(NotificationChecker):
                 pass
         return None
 
-    def _check_bundle_or_process(self, paths):
+    def _check_bundle_or_process(self, paths: dict[str, str]) -> str:
         """Check if bundle exists or process is running."""
         # Try to check if bundle/helper exists
         bundle_path = paths.get("bundle_path")
@@ -507,7 +554,7 @@ class SystemChecker(NotificationChecker):
 
         return "Not Installed"
 
-    def _get_tool_version(self, tool_name, paths):
+    def _get_tool_version(self, tool_name: str, paths: dict[str, str]) -> str:
         """Get version for a specific security tool"""
         try:
             # Special handling for XProtect version extraction
@@ -530,11 +577,11 @@ class SystemChecker(NotificationChecker):
             # Check bundle path or process
             return self._check_bundle_or_process(paths)
 
-        except Exception as e:
-            logger.error(f"Error getting version for {tool_name}: {e}")
+        except Exception:
+            logger.exception(f"Error getting version for {tool_name}")
             return "Unknown"
 
-    def _get_xprotect_status(self):
+    def _get_xprotect_status(self) -> dict[str, str]:
         """Get XProtect status information including scan settings"""
         try:
             result = subprocess.run(
@@ -545,22 +592,27 @@ class SystemChecker(NotificationChecker):
             )
 
             if result.returncode == 0:
-                status_info = {}
-                for line in result.stdout.split('\n'):
-                    line = line.strip()
-                    if 'launch scans:' in line.lower():
-                        status_info['launch_scans'] = 'enabled' if 'enabled' in line.lower() else 'disabled'
-                    elif 'background scans:' in line.lower():
-                        status_info['background_scans'] = 'enabled' if 'enabled' in line.lower() else 'disabled'
-                return status_info
+                return self._parse_xprotect_status(result.stdout)
 
             return {"error": "Unable to get XProtect status"}
 
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
-            logger.error(f"Error getting XProtect status: {e}")
+            logger.exception("Error getting XProtect status")
             return {"error": str(e)}
 
-    def _extract_hardware_model(self, hardware_output):
+    @staticmethod
+    def _parse_xprotect_status(output: str) -> dict[str, str]:
+        """Read the launch and background scan settings from `xprotect status` output."""
+        status_info = {}
+        for line in output.split('\n'):
+            line = line.strip().lower()
+            if 'launch scans:' in line:
+                status_info['launch_scans'] = 'enabled' if 'enabled' in line else 'disabled'
+            elif 'background scans:' in line:
+                status_info['background_scans'] = 'enabled' if 'enabled' in line else 'disabled'
+        return status_info
+
+    def _extract_hardware_model(self, hardware_output: str) -> tuple[Optional[str], Optional[str]]:
         """Extract hardware model identifier and name from system_profiler output"""
         try:
             # Extract both Model Identifier and Model Name
@@ -578,11 +630,27 @@ class SystemChecker(NotificationChecker):
         except Exception:
             return (None, None)
 
-    def _get_macos_marketing_name(self, version):
+    def _get_macos_marketing_name(self, version: str) -> str:
         """Get the marketing name for macOS version from system files"""
+        license_name = self._marketing_name_from_license()
+        if license_name:
+            return license_name
+
+        # Fallback to hardcoded mapping if dynamic method fails
+        try:
+            return self._fallback_marketing_name(version)
+        except (ValueError, IndexError):
+            return self.MACOS_UNKNOWN
+
+    @staticmethod
+    def _marketing_name_from_license() -> Optional[str]:
+        """Read the marketing name from the Setup Assistant licence file (None if unavailable)."""
         try:
             # Try to get marketing name from Setup Assistant license file
-            license_path = "/System/Library/CoreServices/Setup Assistant.app/Contents/Resources/en.lproj/OSXSoftwareLicense.rtf"
+            license_path = (
+                "/System/Library/CoreServices/Setup Assistant.app/Contents/Resources/"
+                "en.lproj/OSXSoftwareLicense.rtf"
+            )
             awk_command = [
                 "awk",
                 "/SOFTWARE LICENSE AGREEMENT FOR macOS/",
@@ -594,53 +662,64 @@ class SystemChecker(NotificationChecker):
                 # Extract marketing name using awk pipeline
                 extract_command = [
                     "sh", "-c",
-                    f"awk '/SOFTWARE LICENSE AGREEMENT FOR macOS/' '{license_path}' | awk -F 'macOS ' '{{print $NF}}' | awk '{{print substr($0, 0, length($0)-1)}}'"
+                    f"awk '/SOFTWARE LICENSE AGREEMENT FOR macOS/' '{license_path}' "
+                    "| awk -F 'macOS ' '{print $NF}' "
+                    "| awk '{print substr($0, 0, length($0)-1)}'"
                 ]
 
                 extract_result = subprocess.run(extract_command, capture_output=True, text=True)
                 if extract_result.returncode == 0 and extract_result.stdout.strip():
                     marketing_name = extract_result.stdout.strip()
-                    # Clean up the marketing name (remove version numbers if present)
-                    marketing_name = marketing_name.split()[0]  # Take first word only
+                    # Keep only the first word
+                    marketing_name = marketing_name.split()[0]
                     return f"macOS {marketing_name}"
 
         except Exception:
             pass
 
-        # Fallback to hardcoded mapping if dynamic method fails
-        try:
-            major_version = int(version.split('.')[0]) if version else 0
+        return None
 
-            # Handle macOS 11+ versions (fallback mapping)
-            if major_version >= 11:
-                marketing_names = {
-                    26: "macOS Tahoe",      # macOS 26.x (2025)
-                    15: "macOS Sequoia",    # macOS 15.x (2024)
-                    14: "macOS Sonoma",     # macOS 14.x (2023)
-                    13: "macOS Ventura",    # macOS 13.x (2022)
-                    12: "macOS Monterey",   # macOS 12.x (2021)
-                    11: "macOS Big Sur"     # macOS 11.x (2020)
-                }
-                return marketing_names.get(major_version, self.MACOS_UNKNOWN)
+    def _fallback_marketing_name(self, version: str) -> str:
+        """Map a macOS version to its marketing name using the built-in table.
 
-            # Handle macOS 10.x versions
-            elif major_version == 10:
-                if version.startswith("10.15"):
-                    return "macOS Catalina"
-                elif version.startswith("10.14"):
-                    return "macOS Mojave"
-                elif version.startswith("10.13"):
-                    return "macOS High Sierra"
-                elif version.startswith("10.12"):
-                    return "macOS Sierra"
-                elif version.startswith("10.11"):
-                    return "OS X El Capitan"
-                elif version.startswith("10.10"):
-                    return "OS X Yosemite"
-                else:
-                    return "macOS (Legacy)"
+        Raises:
+            ValueError: If the major version is not a number
+        """
+        major_version = int(version.split('.')[0]) if version else 0
 
-            return self.MACOS_UNKNOWN
+        # Handle macOS 11+ versions (fallback mapping)
+        if major_version >= 11:
+            marketing_names = {
+                27: "macOS Golden Gate",
+                # macOS 26.x (2025)
+                26: "macOS Tahoe",
+                # macOS 15.x (2024)
+                15: "macOS Sequoia",
+                # macOS 14.x (2023)
+                14: "macOS Sonoma",
+                # macOS 13.x (2022)
+                13: "macOS Ventura",
+                # macOS 12.x (2021)
+                12: "macOS Monterey",
+                # macOS 11.x (2020)
+                11: "macOS Big Sur"
+            }
+            return marketing_names.get(major_version, self.MACOS_UNKNOWN)
 
-        except (ValueError, IndexError):
-            return self.MACOS_UNKNOWN
+        # Handle macOS 10.x versions
+        if major_version == 10:
+            legacy_names = (
+                ("10.15", "macOS Catalina"),
+                ("10.14", "macOS Mojave"),
+                ("10.13", "macOS High Sierra"),
+                ("10.12", "macOS Sierra"),
+                ("10.11", "OS X El Capitan"),
+                ("10.10", "OS X Yosemite"),
+            )
+            for prefix, name in legacy_names:
+                if version.startswith(prefix):
+                    return name
+            return "macOS (Legacy)"
+
+        return self.MACOS_UNKNOWN
+
