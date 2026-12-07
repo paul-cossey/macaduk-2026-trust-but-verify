@@ -12,10 +12,14 @@ import shutil
 import tempfile
 import subprocess
 import plistlib
+import pwd
 from datetime import datetime
+from typing import Any, Optional
 from ..core.config_manager import get_config
 from ..utils.dmg_mounter import mount_dmg, unmount_dmg
-from .installation_validator import InstallationValidator
+from ..core.exceptions import InstallationError
+from ..security.install_media_analyzer import InstallMediaAnalyzer
+from .installation_validator import InstallationValidator, NO_PROFILES_SUMMARY
 
 # Set up logging
 logger = logging.getLogger(__name__)
@@ -23,12 +27,55 @@ logger = logging.getLogger(__name__)
 # Constants
 ARCHIVE_EXTENSIONS = ('.tar.gz', '.tar.bz2', '.tar.xz', '.zip')
 STARTING_INSTALLATION_MSG = "\n   Starting installation...\n"
+# "~" is expanded at call time; the console user's home is added dynamically
+ALLOWED_INSTALLER_ROOTS = ('~', '/Volumes')
+
+
+def _clean_installer_input(raw: str) -> str:
+    """Strip surrounding quotes and escaped spaces from a typed or dragged installer path."""
+    cleaned = raw.strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ('"', "'"):
+        cleaned = cleaned[1:-1]
+    return cleaned.replace('\\ ', ' ')
+
+
+def _console_user_home() -> Optional[str]:
+    """Home folder of the logged-in console user, or None when it can't be found or is root."""
+    try:
+        uid = os.stat('/dev/console').st_uid
+        return pwd.getpwuid(uid).pw_dir if uid != 0 else None
+    except (OSError, KeyError):
+        logger.debug("No console user found; only the current HOME and /Volumes are allowed for installers")
+        return None
+
+
+def resolve_installer_path(raw: str) -> Optional[str]:
+    """Resolve an installer path, returning None unless it is in a home folder or under /Volumes.
+
+    The tool normally runs as root, so the console user's home is allowed as well as the current HOME.
+    """
+    cleaned = _clean_installer_input(raw)
+    if not cleaned:
+        return None
+    candidate = os.path.realpath(os.path.expanduser(cleaned))
+    roots = list(ALLOWED_INSTALLER_ROOTS)
+    console_home = _console_user_home()
+    if console_home:
+        # Running as root, '~' is root's home, so only the console user's home (and /Volumes) is allowed
+        if os.geteuid() == 0:
+            roots.remove('~')
+        roots.append(console_home)
+    for root in roots:
+        resolved_root = os.path.realpath(os.path.expanduser(root))
+        if candidate == resolved_root or candidate.startswith(resolved_root + os.sep):
+            return candidate
+    return None
 
 
 class ManualInstaller:
     """Handles manual user-driven installations with security scanning."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         """Initialize ManualInstaller."""
         # Initialize report_data if not already present
         if not hasattr(self, 'report_data') or self.report_data is None:
@@ -43,7 +90,8 @@ class ManualInstaller:
                 "loop_uninstall_test": {}
             }
 
-    def prompt_for_installer_location(self) -> str:
+    @staticmethod
+    def prompt_for_installer_location() -> str:
         """
         Prompt user for installer file location.
 
@@ -55,47 +103,53 @@ class ManualInstaller:
 
         print("\n=== Installer Location ===")
         print(f"Default location: {default_location}")
+        default_allowed = resolve_installer_path(default_location) is not None
+        if not default_allowed:
+            print("   ⚠️  The default is outside your home folder and /Volumes, so it can't be used.")
         print("Please provide the path to your installer file")
         print("Supported formats: .pkg, .dmg, .zip, .tar, .tar.gz, .tar.bz2, .tar.xz, .bz2, .xz, .gz, .app")
 
         while True:
-            installer_path = input(f"Installer path [{default_location}]: ").strip()
+            default_hint = f" [{default_location}]" if default_allowed else ""
+            installer_path = input(f"Installer path{default_hint}: ").strip()
 
             # Use default if user just presses Enter
-            if not installer_path:
+            if not installer_path and default_allowed:
                 installer_path = default_location
                 print(f"   Using default: {installer_path}")
 
-            # Normalize path:
-            # 1. Remove surrounding quotes (single or double)
-            if (installer_path.startswith('"') and installer_path.endswith('"')) or \
-               (installer_path.startswith("'") and installer_path.endswith("'")):
-                installer_path = installer_path[1:-1]
+            checked_path = ManualInstaller._check_installer_answer(installer_path)
+            if checked_path is not None:
+                return checked_path
 
-            # 2. Replace escaped spaces with actual spaces
-            installer_path = installer_path.replace('\\ ', ' ')
+    @staticmethod
+    def _check_installer_answer(installer_path: str) -> Optional[str]:
+        """Validate one answer at the installer prompt, returning the resolved file or None to ask again."""
+        # Normalize the path and refuse anything outside the home folder or /Volumes
+        resolved_path = resolve_installer_path(installer_path)
+        if resolved_path is None:
+            print("   ❌ Installer must be inside your home folder or under /Volumes.")
+            print("   Please try again.")
+            return None
+        typed_path = os.path.abspath(os.path.expanduser(_clean_installer_input(installer_path)))
+        if resolved_path != typed_path:
+            print(f"   ↪️  Resolved to: {resolved_path}")
 
-            # 3. Expand user path (~/)
-            installer_path = os.path.expanduser(installer_path)
+        # Check if it's a directory (user might have given Downloads folder)
+        if os.path.isdir(resolved_path):
+            print(f"\n   📁 {resolved_path} is a directory.")
+            print("   Please drag and drop the installer file, or type the full path.")
+            return None
 
-            # 4. Normalize path (resolve ../, ./, etc.)
-            installer_path = os.path.normpath(installer_path)
+        # Reject a path that doesn't exist
+        if not os.path.exists(resolved_path):
+            print(f"   ❌ File not found: {resolved_path}")
+            print("   Please verify the path and try again.")
+            return None
+        print(f"   ✅ Found installer: {os.path.basename(resolved_path)}")
+        return resolved_path
 
-            # Check if it's a directory (user might have given Downloads folder)
-            if os.path.isdir(installer_path):
-                print(f"\n   📁 {installer_path} is a directory.")
-                print("   Please drag and drop the installer file, or type the full path.")
-                continue
-
-            # Check if file exists
-            if os.path.exists(installer_path):
-                print(f"   ✅ Found installer: {os.path.basename(installer_path)}")
-                return installer_path
-            else:
-                print(f"   ❌ File not found: {installer_path}")
-                print("   Please verify the path and try again.")
-
-    def _setup_manual_installation(self, installer_path):
+    def _setup_manual_installation(self, installer_path: str) -> tuple[str, str, datetime]:
         """Setup and initialize manual installation.
 
         Args:
@@ -135,7 +189,7 @@ class ManualInstaller:
 
         return installer_name, self.clean_munki_name, start_time
 
-    def _analyze_installer_package(self, installer_path):
+    def _analyze_installer_package(self, installer_path: str) -> None:
         """Analyze installer package for deprecated dependencies (PKG only)."""
         if not installer_path.lower().endswith('.pkg'):
             self._display_non_pkg_info(installer_path)
@@ -171,7 +225,8 @@ class ManualInstaller:
             print(f"   ⚠️  Package analysis failed: {e}")
             logger.warning(f"Package analysis failed: {e}")
 
-    def _display_non_pkg_info(self, installer_path):
+    @staticmethod
+    def _display_non_pkg_info(installer_path: str) -> None:
         """Display info for non-PKG installer types."""
         file_ext = os.path.splitext(installer_path)[1].lower()
         full_name = os.path.basename(installer_path).lower()
@@ -192,7 +247,7 @@ class ManualInstaller:
         else:
             print("   ⚠️  Uncommon file type - please verify it's a valid installer")
 
-    def _run_virustotal_analysis(self, installer_path):
+    def _run_virustotal_analysis(self, installer_path: str) -> None:
         """Run VirusTotal malware analysis on the installer."""
         installer_name = os.path.basename(installer_path)
         print("\nAnalyzing installer for malware with VirusTotal")
@@ -223,7 +278,8 @@ class ManualInstaller:
             print(f"   ⚠️  VirusTotal analysis failed: {e}")
             logger.warning(f"VirusTotal analysis failed: {e}")
 
-    def _display_virustotal_result(self, result, installer_name):
+    @staticmethod
+    def _display_virustotal_result(result: dict[str, Any], installer_name: str) -> None:
         """Display VirusTotal analysis result."""
         status = result.get("status", "unknown")
         if status == "clean":
@@ -242,7 +298,7 @@ class ManualInstaller:
         elif status == "error":
             print(f"   ❌ {installer_name}: Analysis failed - {result.get('message', 'unknown error')}")
 
-    def _run_threatlabs_analysis(self, installer_path):
+    def _run_threatlabs_analysis(self, installer_path: str) -> None:
         """Run ThreatLabs binary analysis."""
         installer_name = os.path.basename(installer_path)
         print("\nAnalyzing installer with ThreatLabs")
@@ -259,8 +315,9 @@ class ManualInstaller:
             from ..utils.binary_extractor import BinaryExtractor
 
             threatlabs = ThreatLabsScanner()
-            if not threatlabs.is_available():
-                print("   ℹ️  ThreatLabs API key not configured - skipping binary analysis")
+            reason = threatlabs.unavailable_reason()
+            if reason:
+                print(f"   ℹ️  ThreatLabs binary analysis skipped: {reason}")
                 return
 
             print(f"   📦 Extracting binaries from {installer_name}...")
@@ -290,7 +347,10 @@ class ManualInstaller:
             else:
                 print(f"   🔍 Submitting {len(scannable_binaries)} binary(ies) to ThreatLabs...")
                 if excluded_count > 0:
-                    logger.info(f"Note: {excluded_count} non-executable(s) excluded (libraries/bundles/plugins not supported by ThreatLabs)")
+                    logger.info(
+                        f"Note: {excluded_count} non-executable(s) excluded "
+                        "(libraries/bundles/plugins not supported by ThreatLabs)"
+                    )
                 scan_results = threatlabs.scan_binaries(scannable_binaries, max_submissions=10)
 
             summary = threatlabs.get_summary(scan_results)
@@ -304,7 +364,8 @@ class ManualInstaller:
             print(f"   ⚠️  ThreatLabs analysis failed: {e}")
             logger.warning(f"ThreatLabs analysis failed: {e}")
 
-    def _display_threatlabs_summary(self, summary):
+    @staticmethod
+    def _display_threatlabs_summary(summary: dict[str, Any]) -> None:
         """Display ThreatLabs analysis summary."""
         if summary['malicious'] > 0:
             print(f"   🚨 THREATS DETECTED: {summary['malicious']} malicious binary(ies)!")
@@ -319,11 +380,15 @@ class ManualInstaller:
             if summary['too_large'] > 0:
                 print(f"   ⚠️  {summary['too_large']} binary(ies) skipped (too large)")
             if summary.get('unsupported', 0) > 0:
-                print(f"   ℹ️  {summary['unsupported']} binary(ies) skipped (file type not supported by ThreatLabs API)")
+                print(
+                    f"   ℹ️  {summary['unsupported']} binary(ies) skipped "
+                    "(file type not supported by ThreatLabs API)"
+                )
             if summary['clean'] == 0 and summary['too_large'] == 0 and summary.get('unsupported', 0) == 0:
                 print("   ℹ️  No binaries successfully analyzed")
 
-    def _install_pkg_file(self, pkg_path: str) -> bool:
+    @staticmethod
+    def _install_pkg_file(pkg_path: str) -> bool:
         """Install a PKG file using the system installer.
 
         Args:
@@ -341,7 +406,8 @@ class ManualInstaller:
                 ['sudo', '/usr/sbin/installer', '-pkg', pkg_path, '-target', '/'],
                 capture_output=True,
                 text=True,
-                timeout=300  # 5 minute timeout
+                # 5 minute timeout
+                timeout=300
             )
 
             elapsed = time.time() - start_time
@@ -356,14 +422,15 @@ class ManualInstaller:
 
         except subprocess.TimeoutExpired:
             print("   ❌ PKG installation timed out")
-            logger.error("PKG installation timed out after 5 minutes")
+            logger.exception("PKG installation timed out after 5 minutes")
             return False
         except Exception as e:
             print(f"   ❌ Error installing PKG: {e}")
-            logger.error(f"Error installing PKG: {e}")
+            logger.exception("Error installing PKG")
             return False
 
-    def _copy_app_to_applications(self, app_path: str, app_name: str = None) -> bool:
+    @staticmethod
+    def _copy_app_to_applications(app_path: str, app_name: Optional[str] = None) -> bool:
         """Copy an app bundle to /Applications.
 
         Args:
@@ -396,11 +463,11 @@ class ManualInstaller:
 
         except subprocess.TimeoutExpired:
             print("   ❌ Copy operation timed out")
-            logger.error(f"Copy operation timed out for {app_name}")
+            logger.exception(f"Copy operation timed out for {app_name}")
             return False
         except Exception as e:
             print(f"   ❌ Error copying app: {e}")
-            logger.error(f"Error copying {app_name} to /Applications: {e}")
+            logger.exception(f"Error copying {app_name} to /Applications")
             return False
 
     def _install_dmg_file(self, dmg_path: str) -> bool:
@@ -428,44 +495,8 @@ class ManualInstaller:
 
             # Scan mount point for installable content
             print("   📋 Step 2/3: Scanning DMG contents...")
-            installed = False
             items = os.listdir(mount_point)
-
-            # Look for PKG files first
-            pkg_files = [f for f in items if f.lower().endswith('.pkg')]
-            if pkg_files:
-                print(f"   🔍 Found PKG installer: {pkg_files[0]}")
-                for pkg_file in pkg_files:
-                    pkg_path = os.path.join(mount_point, pkg_file)
-                    if self._install_pkg_file(pkg_path):
-                        installed = True
-                        break
-
-            # Look for app bundles if no PKG found
-            if not installed:
-                app_bundles = [f for f in items if f.lower().endswith('.app')]
-                if app_bundles:
-                    print(f"   🔍 Found application: {app_bundles[0]}")
-                    for app_bundle in app_bundles:
-                        app_path = os.path.join(mount_point, app_bundle)
-                        if os.path.isdir(app_path):
-                            if self._copy_app_to_applications(app_path):
-                                installed = True
-                                break
-
-            # Look for folders to copy if no app bundles
-            if not installed:
-                folders = [
-                    f for f in items if os.path.isdir(os.path.join(mount_point, f))
-                    and not f.startswith('.')
-                    and f not in ['.background', '.Trashes', '.fseventsd']
-                ]
-                if folders:
-                    for folder in folders:
-                        folder_path = os.path.join(mount_point, folder)
-                        if self._copy_app_to_applications(folder_path, folder):
-                            installed = True
-                            break
+            installed = self._install_dmg_contents(mount_point, items)
 
             if not installed:
                 print("   ⚠️  No installable content found in DMG")
@@ -482,16 +513,63 @@ class ManualInstaller:
             return False
         except Exception as e:
             print(f"   ❌ Error processing DMG: {e}")
-            logger.error(f"Error processing DMG {dmg_path}: {e}")
+            logger.exception(f"Error processing DMG {dmg_path}")
             return False
         finally:
-            # Unmount DMG
-            if mount_point:
-                print("   🔄 Step 3/3: Unmounting DMG...")
-                if unmount_dmg(mount_point):
-                    print("   ✅ DMG unmounted successfully")
-                else:
-                    print("   ⚠️  DMG unmount may not have completed cleanly")
+            self._unmount_dmg_if_mounted(mount_point)
+
+    def _install_dmg_contents(self, mount_point: str, items: list[str]) -> bool:
+        """Install the first PKG, app bundle or folder that installs from a mounted DMG, in that order."""
+        return (
+            self._install_first_pkg(mount_point, items)
+            or self._install_first_app_bundle(mount_point, items)
+            or self._install_first_folder(mount_point, items)
+        )
+
+    def _install_first_pkg(self, mount_point: str, items: list[str]) -> bool:
+        """Install PKG files from a mounted DMG until one succeeds."""
+        pkg_files = [f for f in items if f.lower().endswith('.pkg')]
+        if not pkg_files:
+            return False
+
+        print(f"   🔍 Found PKG installer: {pkg_files[0]}")
+        return any(self._install_pkg_file(os.path.join(mount_point, pkg_file)) for pkg_file in pkg_files)
+
+    def _install_first_app_bundle(self, mount_point: str, items: list[str]) -> bool:
+        """Copy app bundles from a mounted DMG to /Applications until one succeeds."""
+        app_bundles = [f for f in items if f.lower().endswith('.app')]
+        if not app_bundles:
+            return False
+
+        print(f"   🔍 Found application: {app_bundles[0]}")
+        for app_bundle in app_bundles:
+            app_path = os.path.join(mount_point, app_bundle)
+            if os.path.isdir(app_path) and self._copy_app_to_applications(app_path):
+                return True
+        return False
+
+    def _install_first_folder(self, mount_point: str, items: list[str]) -> bool:
+        """Copy visible folders from a mounted DMG to /Applications until one succeeds."""
+        folders = [
+            f for f in items if os.path.isdir(os.path.join(mount_point, f))
+            and not f.startswith('.')
+            and f not in ['.background', '.Trashes', '.fseventsd']
+        ]
+        return any(
+            self._copy_app_to_applications(os.path.join(mount_point, folder), folder) for folder in folders
+        )
+
+    @staticmethod
+    def _unmount_dmg_if_mounted(mount_point: Optional[str]) -> None:
+        """Unmount the DMG (if it was mounted) and report the outcome."""
+        if not mount_point:
+            return
+
+        print("   🔄 Step 3/3: Unmounting DMG...")
+        if unmount_dmg(mount_point):
+            print("   ✅ DMG unmounted successfully")
+        else:
+            print("   ⚠️  DMG unmount may not have completed cleanly")
 
     def _install_archive_file(self, archive_path: str) -> bool:
         """Unpack archive and copy app bundle or folder to /Applications.
@@ -510,74 +588,8 @@ class ManualInstaller:
             # Create temporary directory
             temp_dir = tempfile.mkdtemp(prefix='manual_install_')
 
-            # Determine archive type and unpack
-            file_name = os.path.basename(archive_path).lower()
-
-            if file_name.endswith('.zip'):
-                result = subprocess.run(
-                    ['unzip', '-q', archive_path, '-d', temp_dir],
-                    capture_output=True,
-                    timeout=120
-                )
-            elif file_name.endswith(('.tar.gz', '.tgz')):
-                result = subprocess.run(
-                    ['tar', '-xzf', archive_path, '-C', temp_dir],
-                    capture_output=True,
-                    timeout=120
-                )
-            elif file_name.endswith(('.tar.bz2', '.tbz')):
-                result = subprocess.run(
-                    ['tar', '-xjf', archive_path, '-C', temp_dir],
-                    capture_output=True,
-                    timeout=120
-                )
-            elif file_name.endswith(('.tar.xz', '.txz')):
-                result = subprocess.run(
-                    ['tar', '-xJf', archive_path, '-C', temp_dir],
-                    capture_output=True,
-                    timeout=120
-                )
-            elif file_name.endswith('.tar'):
-                result = subprocess.run(
-                    ['tar', '-xf', archive_path, '-C', temp_dir],
-                    capture_output=True,
-                    timeout=120
-                )
-            elif file_name.endswith('.gz'):
-                result = subprocess.run(
-                    ['gunzip', '-c', archive_path],
-                    capture_output=True,
-                    timeout=120
-                )
-                # For .gz, output goes to stdout
-                if result.returncode == 0:
-                    output_file = os.path.join(temp_dir, os.path.splitext(os.path.basename(archive_path))[0])
-                    with open(output_file, 'wb') as f:
-                        f.write(result.stdout)
-            elif file_name.endswith('.bz2'):
-                result = subprocess.run(
-                    ['bunzip2', '-c', archive_path],
-                    capture_output=True,
-                    timeout=120
-                )
-                # For .bz2, output goes to stdout
-                if result.returncode == 0:
-                    output_file = os.path.join(temp_dir, os.path.splitext(os.path.basename(archive_path))[0])
-                    with open(output_file, 'wb') as f:
-                        f.write(result.stdout)
-            elif file_name.endswith('.xz'):
-                result = subprocess.run(
-                    ['xz', '-d', '-c', archive_path],
-                    capture_output=True,
-                    timeout=120
-                )
-                # For .xz, output goes to stdout
-                if result.returncode == 0:
-                    output_file = os.path.join(temp_dir, os.path.splitext(os.path.basename(archive_path))[0])
-                    with open(output_file, 'wb') as f:
-                        f.write(result.stdout)
-            else:
-                print("   ❌ Unsupported archive format")
+            result = self._unpack_archive(archive_path, temp_dir)
+            if result is None:
                 return False
 
             if result.returncode != 0:
@@ -589,32 +601,7 @@ class ManualInstaller:
 
             # Look for app bundles or folders to install
             print("   🔍 Step 2/3: Searching for installable content...")
-            installed = False
-            for root, dirs, _files in os.walk(temp_dir):
-                # Look for .app bundles
-                for dir_name in dirs:
-                    if dir_name.lower().endswith('.app'):
-                        app_path = os.path.join(root, dir_name)
-                        if self._copy_app_to_applications(app_path):
-                            installed = True
-                            break
-                if installed:
-                    break
-
-            # If no app bundle found, look for a single top-level folder to copy
-            if not installed:
-                top_level_items = os.listdir(temp_dir)
-                folders = [
-                    f for f in top_level_items
-                    if os.path.isdir(os.path.join(temp_dir, f))
-                    and not f.startswith('.')
-                    and not f.startswith('__MACOSX')
-                ]
-
-                if len(folders) == 1:
-                    folder_path = os.path.join(temp_dir, folders[0])
-                    if self._copy_app_to_applications(folder_path, folders[0]):
-                        installed = True
+            installed = self._install_archive_contents(temp_dir)
 
             if not installed:
                 print("   ⚠️  No installable content found in archive")
@@ -630,17 +617,92 @@ class ManualInstaller:
             return False
         except Exception as e:
             print(f"   ❌ Error processing archive: {e}")
-            logger.error(f"Error processing archive {archive_path}: {e}")
+            logger.exception(f"Error processing archive {archive_path}")
             return False
         finally:
-            # Clean up temporary directory
-            if temp_dir and os.path.exists(temp_dir):
-                print("   🧹 Step 3/3: Cleaning up temporary files...")
-                try:
-                    shutil.rmtree(temp_dir)
-                    print("   ✅ Cleanup completed")
-                except Exception as e:
-                    logger.warning(f"Failed to clean up temp directory: {e}")
+            self._cleanup_temp_dir(temp_dir)
+
+    @staticmethod
+    def _archive_command(file_name: str, archive_path: str, temp_dir: str) -> Optional[tuple[list[str], bool]]:
+        """Pick the unpack command for an archive name.
+
+        Returns:
+            (command, output_to_stdout) or None if the format is unsupported
+        """
+        extract_to = ['-C', temp_dir]
+        formats: list[tuple[tuple[str, ...], list[str], bool]] = [
+            (('.zip',), ['unzip', '-q', archive_path, '-d', temp_dir], False),
+            (('.tar.gz', '.tgz'), ['tar', '-xzf', archive_path, *extract_to], False),
+            (('.tar.bz2', '.tbz'), ['tar', '-xjf', archive_path, *extract_to], False),
+            (('.tar.xz', '.txz'), ['tar', '-xJf', archive_path, *extract_to], False),
+            (('.tar',), ['tar', '-xf', archive_path, *extract_to], False),
+            (('.gz',), ['gunzip', '-c', archive_path], True),
+            (('.bz2',), ['bunzip2', '-c', archive_path], True),
+            (('.xz',), ['xz', '-d', '-c', archive_path], True),
+        ]
+        for suffixes, command, to_stdout in formats:
+            if file_name.endswith(suffixes):
+                return command, to_stdout
+        return None
+
+    def _unpack_archive(self, archive_path: str, temp_dir: str) -> Optional[Any]:
+        """Unpack an archive into temp_dir.
+
+        Returns:
+            The subprocess result, or None if the archive format is unsupported
+        """
+        file_name = os.path.basename(archive_path).lower()
+        archive_command = self._archive_command(file_name, archive_path, temp_dir)
+        if archive_command is None:
+            print("   ❌ Unsupported archive format")
+            return None
+
+        command, to_stdout = archive_command
+        result = subprocess.run(command, capture_output=True, timeout=120)
+        # For single-file compressors (.gz, .bz2, .xz), output goes to stdout
+        if to_stdout and result.returncode == 0:
+            output_file = os.path.join(temp_dir, os.path.splitext(os.path.basename(archive_path))[0])
+            with open(output_file, 'wb') as f:
+                f.write(result.stdout)
+        return result
+
+    def _install_archive_contents(self, temp_dir: str) -> bool:
+        """Install an app bundle from the unpacked archive, else its single top-level folder."""
+        return self._install_first_unpacked_app(temp_dir) or self._install_single_top_level_folder(temp_dir)
+
+    def _install_first_unpacked_app(self, temp_dir: str) -> bool:
+        """Copy .app bundles found anywhere under temp_dir to /Applications until one succeeds."""
+        for root, dirs, _files in os.walk(temp_dir):
+            for dir_name in dirs:
+                if dir_name.lower().endswith('.app') and self._copy_app_to_applications(os.path.join(root, dir_name)):
+                    return True
+        return False
+
+    def _install_single_top_level_folder(self, temp_dir: str) -> bool:
+        """Copy the unpacked archive's only top-level folder to /Applications, if there is exactly one."""
+        folders = [
+            f for f in os.listdir(temp_dir)
+            if os.path.isdir(os.path.join(temp_dir, f))
+            and not f.startswith('.')
+            and not f.startswith('__MACOSX')
+        ]
+        if len(folders) != 1:
+            return False
+
+        return self._copy_app_to_applications(os.path.join(temp_dir, folders[0]), folders[0])
+
+    @staticmethod
+    def _cleanup_temp_dir(temp_dir: Optional[str]) -> None:
+        """Remove the temporary extraction directory, if it exists."""
+        if not (temp_dir and os.path.exists(temp_dir)):
+            return
+
+        print("   🧹 Step 3/3: Cleaning up temporary files...")
+        try:
+            shutil.rmtree(temp_dir)
+            print("   ✅ Cleanup completed")
+        except Exception as e:
+            logger.warning(f"Failed to clean up temp directory: {e}")
 
     def _auto_install_media(self, installer_path: str) -> bool:
         """Automatically install media based on file type.
@@ -678,7 +740,7 @@ class ManualInstaller:
             print("   ❌ Unsupported file type for auto-installation")
             return False
 
-    def _start_monitoring_and_guide_user(self, installer_path, start_time):
+    def _start_monitoring_and_guide_user(self, installer_path: str, start_time: datetime) -> None:
         """Start security monitoring and provide user installation guidance."""
         print("\nStarting Security Monitoring")
         print("=" * 60)
@@ -689,7 +751,10 @@ class ManualInstaller:
         success = self.start_security_monitoring()
 
         self.report_data['security_monitoring_active'] = success
-        print("   ✅ Security monitoring active" if success else "   ⚠️  Some security monitoring tools may not have started")
+        print(
+            "   ✅ Security monitoring active" if success
+            else "   ⚠️  Some security monitoring tools may not have started"
+        )
 
         time.sleep(2)
 
@@ -736,7 +801,8 @@ class ManualInstaller:
         )
         print("\n✅ Installation reported as complete by user")
 
-    def _display_manual_install_guidance(self, installer_path):
+    @staticmethod
+    def _display_manual_install_guidance(installer_path: str) -> None:
         """Display manual installation guidance based on file type.
 
         Args:
@@ -765,7 +831,7 @@ class ManualInstaller:
         print("   3. Test any key functionality if needed")
         print("   4. Quit the application when finished")
 
-    def _wait_for_security_events(self):
+    def _wait_for_security_events(self) -> None:
         """Check for any remaining security events."""
         print("\nMonitoring for security and system events")
         print("=" * 60)
@@ -778,13 +844,16 @@ class ManualInstaller:
             # Final check for monitoring events
             self.check_monitoring_events()
 
-        except Exception as e:
-            logger.error(f"Error during monitoring: {e}")
+        except Exception:
+            logger.exception("Error during monitoring")
 
         self.stop_security_monitoring()
 
-    def _run_post_install_tasks(self, installer_name):
+    def _run_post_install_tasks(self, installer_name: str) -> None:
         """Run post-installation tasks."""
+        # Permissions vs app type, and AI agents (apps found via the install media analysis)
+        InstallationValidator.run_capability_analysis(self.report_data, title=installer_name)
+
         # KnockKnock scan
         if self.report_data.get('knockknock_available') and hasattr(self, 'knockknock_scanner'):
             print("\nRunning KnockKnock Post-Installation Analysis")
@@ -842,16 +911,14 @@ class ManualInstaller:
                 self._set_empty_configuration_profiles()
 
         except Exception as e:
-            import traceback
-            logger.error(f"Error in code signing verification: {e}")
-            logger.error(f"Traceback: {traceback.format_exc()}")
+            logger.exception("Error in code signing verification")
             print(f"❌ Error in code signing verification: {e}")
             self._set_empty_configuration_profiles(error=str(e))
 
         # Completion message is now displayed in main workflow after all prompts
         # self._display_completion_message()
 
-    def _set_empty_configuration_profiles(self, error=None):
+    def _set_empty_configuration_profiles(self, error: Optional[str] = None) -> None:
         """Set empty configuration profiles in report data."""
         base_data = {
             'generated_profiles': [],
@@ -862,11 +929,11 @@ class ManualInstaller:
             base_data['error'] = error
             base_data['profile_summary'] = f"## Configuration Profiles\n\nError during profile generation: {error}\n"
         else:
-            base_data['profile_summary'] = "## Configuration Profiles\n\nNo applications were analyzed for configuration profiles.\n"
+            base_data['profile_summary'] = NO_PROFILES_SUMMARY
 
         self.report_data['configuration_profiles'] = base_data
 
-    def _enhance_profiles_with_system_data(self):
+    def _enhance_profiles_with_system_data(self) -> None:
         """
         Enhance generated profiles with system-detected data (BTM changes, login items).
         Uses only the NEW/CHANGED items detected during installation, not all system items.
@@ -919,11 +986,13 @@ class ManualInstaller:
 
         except Exception as e:
             import traceback
-            logger.error(f"Error enhancing profiles with system data: {e}", exc_info=True)
+            logger.exception("Error enhancing profiles with system data")
             print(f"   ⚠️  Error enhancing profiles: {e}")
             print(f"   🐛 DEBUG Traceback: {traceback.format_exc()}")
 
-    def _extract_apps_from_login_item_changes(self, login_item_changes):
+    def _extract_apps_from_login_item_changes(
+        self, login_item_changes: list[Any]
+    ) -> dict[str, list[tuple[str, str, str, str]]]:
         """
         Extract unique apps from detected login item changes, grouped by team_id.
 
@@ -931,21 +1000,16 @@ class ManualInstaller:
             login_item_changes: List of login item changes (dicts and strings) from system comparison
 
         Returns:
-            Dict mapping team_id to list of (app_name, bundle_id, team_id) tuples
+            Dict mapping team_id to list of (app_name, bundle_id, team_id, rule_type) tuples
         """
-        team_groups = {}
+        team_groups: dict[str, list[tuple[str, str, str, str]]] = {}
 
         for item_change in login_item_changes:
             # Process string items (file changes like "New file: LaunchAgent: ...")
             if isinstance(item_change, str):
                 item_info = self._parse_launch_file_string(item_change)
                 if item_info:
-                    app_name, bundle_id, team_id, rule_type = item_info
-                    if team_id not in team_groups:
-                        team_groups[team_id] = []
-                    # Store with rule_type for profile generation
-                    team_groups[team_id].append((app_name, bundle_id, team_id, rule_type))
-                    logger.info(f"Added login item from launch file: {app_name} ({bundle_id}, team: {team_id}, rule: {rule_type})")
+                    self._add_login_item(team_groups, item_info, "Added login item from launch file")
                 else:
                     logger.debug(f"Could not parse launch file string: {item_change}")
                 continue
@@ -956,22 +1020,23 @@ class ManualInstaller:
                 continue
 
             item_info = self._parse_login_item_change(item_change)
-            if not item_info:
-                continue
-
-            app_name, bundle_id, team_id, rule_type = item_info
-
-            # Group by team_id
-            if team_id not in team_groups:
-                team_groups[team_id] = []
-
-            # Use the rule_type determined by URL analysis
-            team_groups[team_id].append((app_name, bundle_id, team_id, rule_type))
-            logger.info(f"Added login item for enhancement: {app_name} ({bundle_id}, team: {team_id}, rule: {rule_type})")
+            if item_info:
+                self._add_login_item(team_groups, item_info, "Added login item for enhancement")
 
         return team_groups
 
-    def _parse_login_item_change(self, item_change):
+    @staticmethod
+    def _add_login_item(
+        team_groups: dict[str, list[tuple[str, str, str, str]]],
+        item_info: tuple[str, str, str, str],
+        log_prefix: str
+    ) -> None:
+        """Group a parsed login item by team_id, keeping the rule_type for profile generation."""
+        app_name, bundle_id, team_id, rule_type = item_info
+        team_groups.setdefault(team_id, []).append(item_info)
+        logger.info(f"{log_prefix}: {app_name} ({bundle_id}, team: {team_id}, rule: {rule_type})")
+
+    def _parse_login_item_change(self, item_change: dict[str, Any]) -> Optional[tuple[str, str, str, str]]:
         """Parse a login item change dictionary and extract app info."""
         identifier = item_change.get('identifier', '')
         team_id = item_change.get('team_identifier', '')
@@ -996,14 +1061,16 @@ class ManualInstaller:
 
         # Determine rule type based on URL
         # If URL contains LaunchAgents or LaunchDaemons, use Label rule type
-        rule_type = 'BundleIdentifier'  # Default for regular apps
+        # Default for regular apps
+        rule_type = 'BundleIdentifier'
         if url and ('/LaunchAgents/' in url or '/LaunchDaemons/' in url):
             rule_type = 'Label'
             logger.info(f"Detected LaunchAgent/Daemon from URL: {url}, using rule_type=Label")
 
         return app_name, bundle_id, team_id, rule_type
 
-    def _extract_bundle_id_from_identifier(self, identifier):
+    @staticmethod
+    def _extract_bundle_id_from_identifier(identifier: str) -> str:
         """Extract bundle ID from BTM identifier."""
         if not identifier or '.' not in identifier:
             return identifier
@@ -1013,7 +1080,8 @@ class ManualInstaller:
             return parts[1]
         return identifier
 
-    def _derive_app_name(self, name, bundle_id):
+    @staticmethod
+    def _derive_app_name(name: Optional[str], bundle_id: str) -> str:
         """Derive app name from name or bundle_id."""
         if name and name not in ['(null)', 'Unknown']:
             return name
@@ -1028,7 +1096,7 @@ class ManualInstaller:
         # For camelCase names, just capitalize the first letter and preserve the rest
         return simple_name[0].upper() + simple_name[1:] if simple_name else simple_name
 
-    def _parse_launch_file_string(self, file_string):
+    def _parse_launch_file_string(self, file_string: str) -> Optional[tuple[str, str, str, str]]:
         """
         Parse LaunchAgent/LaunchDaemon file string and extract app info from plist.
 
@@ -1036,7 +1104,7 @@ class ManualInstaller:
             file_string: String like "New file: LaunchAgent: com.example.app.plist"
 
         Returns:
-            Tuple of (app_name, bundle_id, team_id) or None if parsing fails
+            Tuple of (app_name, bundle_id, team_id, rule_type) or None if parsing fails
         """
         try:
             # Parse the string format: "New file: LaunchAgent: filename.plist"
@@ -1047,7 +1115,8 @@ class ManualInstaller:
             if len(parts) < 3:
                 return None
 
-            item_type = parts[1].strip()  # "LaunchAgent" or "LaunchDaemon"
+            # "LaunchAgent" or "LaunchDaemon"
+            item_type = parts[1].strip()
             plist_filename = parts[2].strip()
 
             # Construct full path
@@ -1102,11 +1171,12 @@ class ManualInstaller:
             # Return tuple with rule_type indicator: (app_name, bundle_id, team_id, rule_type)
             return app_name, bundle_id, team_id, 'Label'
 
-        except Exception as e:
-            logger.error(f"Error parsing launch file string '{file_string}': {e}")
+        except Exception:
+            logger.exception(f"Error parsing launch file string '{file_string}'")
             return None
 
-    def _extract_team_id_from_program(self, program_path):
+    @staticmethod
+    def _extract_team_id_from_program(program_path: Optional[str]) -> Optional[str]:
         """
         Extract team ID from program binary using codesign.
 
@@ -1136,16 +1206,16 @@ class ManualInstaller:
 
             return None
 
-        except Exception as e:
-            logger.error(f"Error extracting team ID from {program_path}: {e}")
+        except Exception:
+            logger.exception(f"Error extracting team ID from {program_path}")
             return None
 
-    def _enhance_profiles_for_detected_items(self, apps_to_enhance):
+    def _enhance_profiles_for_detected_items(self, apps_to_enhance: dict[str, list[tuple[str, str, str, str]]]) -> int:
         """
         Enhance profiles for detected login items grouped by team.
 
         Args:
-            apps_to_enhance: Dict mapping team_id to list of (app_name, bundle_id, team_id)
+            apps_to_enhance: Dict mapping team_id to list of (app_name, bundle_id, team_id, rule_type)
 
         Returns:
             int: Number of profiles enhanced
@@ -1171,7 +1241,10 @@ class ManualInstaller:
                     'rule_type': rule_type,
                     'detection_reason': f"Detected via {'LaunchAgent/Daemon' if rule_type == 'Label' else 'BTM'}"
                 })
-                logger.info(f"DEBUG: Adding login item: bundle_id={bundle_id_item}, team_id={team_id_item}, rule_type={rule_type}")
+                logger.info(
+                    f"DEBUG: Adding login item: bundle_id={bundle_id_item}, "
+                    f"team_id={team_id_item}, rule_type={rule_type}"
+                )
 
             # Generate profile directly with the collected items
             updated_profiles = self._generate_profile_for_login_items(
@@ -1187,7 +1260,10 @@ class ManualInstaller:
 
         return enhanced_count
 
-    def _generate_profile_for_login_items(self, app_name, login_items_data):
+    @staticmethod
+    def _generate_profile_for_login_items(
+        app_name: str, login_items_data: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
         """
         Generate Managed Login Items profile directly from collected login items.
 
@@ -1219,11 +1295,12 @@ class ManualInstaller:
             logger.info(f"Generated Managed Login Items profile for {app_name} with {len(login_items_data)} items")
             return [profile_dict]
 
-        except Exception as e:
-            logger.error(f"Error generating profile for {app_name}: {e}")
+        except Exception:
+            logger.exception(f"Error generating profile for {app_name}")
             return []
 
-    def _create_filtered_btm_data(self, login_item_changes, target_team_id):
+    @staticmethod
+    def _create_filtered_btm_data(login_item_changes: list[dict[str, Any]], target_team_id: str) -> str:
         """
         Create filtered BTM data containing only items from detected changes for a specific team.
 
@@ -1244,11 +1321,14 @@ class ManualInstaller:
 
         # Join all sections with newlines
         filtered_btm = '\n'.join(filtered_items)
-        logger.info(f"Created filtered BTM data for team {target_team_id}: {len(filtered_btm)} bytes, {len(filtered_items)} items")
+        logger.info(
+            f"Created filtered BTM data for team {target_team_id}: "
+            f"{len(filtered_btm)} bytes, {len(filtered_items)} items"
+        )
 
         return filtered_btm
 
-    def _update_report_with_enhanced_profiles(self, app_name, updated_profiles):
+    def _update_report_with_enhanced_profiles(self, app_name: str, updated_profiles: list[dict[str, Any]]) -> None:
         """Update report data with enhanced profiles."""
         if 'configuration_profiles' not in self.report_data:
             return
@@ -1261,7 +1341,7 @@ class ManualInstaller:
 
         self.report_data['configuration_profiles']['generated_profiles'] = filtered_profiles
 
-        # Ensure munki_item_name is set for EA/recipe generation
+        # Ensure munki_item_name is set for EA generation
         if not self.munki_item_name and hasattr(self, 'clean_munki_name'):
             self.munki_item_name = self.clean_munki_name
 
@@ -1275,14 +1355,16 @@ class ManualInstaller:
                     existing_files.append(filename)
             self.report_data['configuration_profiles']['saved_files'] = existing_files
 
-    def _display_enhancement_results(self, enhanced_count):
+    @staticmethod
+    def _display_enhancement_results(enhanced_count: int) -> None:
         """Display profile enhancement results."""
         if enhanced_count > 0:
             print(f"\n✅ Profile enhancement completed - enhanced {enhanced_count} profile(s)")
         else:
             print("\n   ℹ️  No profiles needed enhancement")
 
-    def _display_completion_message(self):
+    @staticmethod
+    def _display_completion_message() -> None:
         """Display completion message."""
         print("\n\n✅ Manual installation testing completed successfully")
         print("\n" + "=" * 60)
@@ -1291,7 +1373,7 @@ class ManualInstaller:
         print("   No automated uninstallation is performed for manual installs.")
         print("=" * 60)
 
-    def manual_install_and_test(self, installer_path: str = None):
+    def manual_install_and_test(self, installer_path: Optional[str] = None) -> bool:
         """
         Manual installation workflow with security scanning.
 
@@ -1305,6 +1387,11 @@ class ManualInstaller:
             # Get installer location if not provided
             if not installer_path:
                 installer_path = self.prompt_for_installer_location()
+            else:
+                resolved_path = resolve_installer_path(installer_path)
+                if resolved_path is None:
+                    raise InstallationError("Installer must be inside your home folder or under /Volumes")
+                installer_path = resolved_path
 
             # Setup and initialize
             installer_name, _, start_time = self._setup_manual_installation(installer_path)
@@ -1315,6 +1402,12 @@ class ManualInstaller:
             # Run security analyses
             self._run_virustotal_analysis(installer_path)
             self._run_threatlabs_analysis(installer_path)
+
+            # Review the installer and its scripts before anything is installed
+            analyzer = InstallMediaAnalyzer(console_user=self._get_console_user())
+            if not InstallationValidator.review_install_media(
+                    analyzer, self.report_data, installer_name, [installer_path]):
+                raise InstallationError("Installation cancelled after the install media review")
 
             # Start monitoring and guide user through installation
             self._start_monitoring_and_guide_user(installer_path, start_time)
@@ -1338,6 +1431,6 @@ class ManualInstaller:
             print("\n\n❌ Installation cancelled by user")
             return False
         except Exception as e:
-            logger.error(f"Error during manual installation: {e}", exc_info=True)
+            logger.exception("Error during manual installation")
             print(f"\n❌ Error during manual installation: {e}")
             return False

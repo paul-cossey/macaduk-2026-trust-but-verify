@@ -4,9 +4,16 @@
 Report generator module for creating markdown reports.
 """
 
+from __future__ import annotations
+
 import os
 import re
 import logging
+from typing import Any, Optional
+
+from ..utils.local_model import LocalModel
+from .output_parser import OutputParser
+from .formatting import CODE_ONLY_NOTE, GAP_MARKER, ai_block, text_block, wrap_text
 
 # Set up logging
 logger = logging.getLogger(__name__)
@@ -20,14 +27,25 @@ class ReportGenerator:
     NO_SYSTEM_EXTENSIONS = "No System Extensions found"
     NO_LOGIN_ITEMS_CHANGES = "No login items changes detected"
     INDENTED_CODE_BLOCK = "    ```"
+    # DHS VirusTotal status -> (label, detection ratio shown when the scan has none)
+    DHS_VT_FLAGGED = {
+        "clean": ("✅ CLEAN", "0/0"),
+        "malicious": ("⚠️ MALICIOUS", "unknown"),
+        "suspicious": ("⚠️ SUSPICIOUS", "unknown"),
+    }
+    # BlockBlock process fields reported as "key: label" lines, in report order
+    BB_PROCESS_FIELDS = (
+        ('name', 'Name'), ('pid', 'PID'), ('path', 'Path'), ('architecture', 'Architecture'), ('uid', 'UID'),
+    )
 
-    def __init__(self):
+    def __init__(self) -> None:
         """Initialize the ReportGenerator."""
         # These attributes will be available through multiple inheritance
         # in the CompositeTester class from AutoUpdateTester
         pass
 
-    def _format_vt_file_status(self, result):
+    @staticmethod
+    def _format_vt_file_status(result: dict[str, Any]) -> list[str]:
         """Format status section for a VirusTotal file result.
 
         Args:
@@ -64,7 +82,8 @@ class ReportGenerator:
 
         return lines
 
-    def _add_vt_file_metadata(self, result):
+    @staticmethod
+    def _add_vt_file_metadata(result: dict[str, Any]) -> list[str]:
         """Add metadata fields for a VirusTotal file result.
 
         Args:
@@ -89,7 +108,10 @@ class ReportGenerator:
 
         return lines
 
-    def _add_vt_summary_recommendation(self, malicious_files, suspicious_files, error_files, manual_check):
+    @staticmethod
+    def _add_vt_summary_recommendation(
+        malicious_files: int, suspicious_files: int, error_files: int, manual_check: int
+    ) -> list[str]:
         """Add summary and recommendation for VirusTotal analysis.
 
         Args:
@@ -102,36 +124,37 @@ class ReportGenerator:
             list: Formatted recommendation lines
         """
         if malicious_files > 0:
-            return [
+            lines = [
                 "🚨 SECURITY ALERT: Malicious files detected!",
                 "Action required: Do not deploy this software until malware is resolved.",
                 ""
             ]
         elif suspicious_files > 0:
-            return [
+            lines = [
                 "⚠️ WARNING: Suspicious files detected.",
                 "Action required: Review VirusTotal reports before deployment.",
                 ""
             ]
         elif error_files > 0:
-            return [
+            lines = [
                 "❌ ANALYSIS ERRORS: Some files could not be analyzed.",
                 "Action required: Manual VirusTotal verification required for failed analyses.",
                 ""
             ]
         elif manual_check > 0:
-            return [
+            lines = [
                 "📋 Manual verification required for some files.",
                 "Action required: Upload large files manually to VirusTotal.",
                 ""
             ]
         else:
-            return [
+            lines = [
                 "✅ All analyzed files passed malware screening.",
                 ""
             ]
+        return lines
 
-    def _format_virustotal_section(self):
+    def _format_virustotal_section(self) -> list[str]:
         """Format VirusTotal malware analysis section.
 
         Returns:
@@ -207,7 +230,8 @@ class ReportGenerator:
         sections.append("```")
         return sections
 
-    def _format_tl_binary_basic_info(self, result):
+    @staticmethod
+    def _format_tl_binary_basic_info(result: dict[str, Any]) -> list[str]:
         """Format basic information for a ThreatLabs binary result.
 
         Args:
@@ -242,7 +266,8 @@ class ReportGenerator:
 
         return lines
 
-    def _format_tl_threat_level(self, result):
+    @staticmethod
+    def _format_tl_threat_level(result: dict[str, Any]) -> list[str]:
         """Format threat level section for a ThreatLabs binary result.
 
         Args:
@@ -288,7 +313,8 @@ class ReportGenerator:
 
         return lines
 
-    def _format_tl_detections(self, result):
+    @staticmethod
+    def _format_tl_detections(result: dict[str, Any]) -> list[str]:
         """Format detections section for a ThreatLabs binary result.
 
         Args:
@@ -301,7 +327,8 @@ class ReportGenerator:
 
         if result.get('detections'):
             lines.append(f"  Detections: {len(result['detections'])}")
-            for detection in result['detections'][:3]:  # Show first 3
+            # Show first 3
+            for detection in result['detections'][:3]:
                 det_type = detection.get('type', 'unknown')
                 severity = detection.get('severity', 'unknown')
                 desc = detection.get('description', 'No description')
@@ -312,7 +339,8 @@ class ReportGenerator:
 
         return lines
 
-    def _add_tl_summary_recommendation(self, summary, results):
+    @staticmethod
+    def _add_tl_summary_recommendation(summary: dict[str, Any], results: dict[str, Any]) -> list[str]:
         """Add summary and recommendation for ThreatLabs analysis.
 
         Args:
@@ -351,7 +379,8 @@ class ReportGenerator:
         # Add errors if any
         if results.get('errors'):
             lines.append("Errors encountered:")
-            for error in results['errors'][:5]:  # Show first 5 errors
+            # Show first 5 errors
+            for error in results['errors'][:5]:
                 lines.append(f"  - {error}")
             if len(results['errors']) > 5:
                 lines.append(f"  ... and {len(results['errors']) - 5} more errors")
@@ -359,7 +388,7 @@ class ReportGenerator:
 
         return lines
 
-    def _format_threatlabs_section(self):
+    def _format_threatlabs_section(self) -> list[str]:
         """Format ThreatLabs binary analysis section.
 
         Returns:
@@ -416,7 +445,7 @@ class ReportGenerator:
         sections.append("```")
         return sections
 
-    def _format_security_tool_sections(self, tool_events):
+    def _format_security_tool_sections(self, tool_events: dict[str, list[dict[str, Any]]]) -> list[str]:
         """Format all security monitoring tool sections.
 
         Args:
@@ -450,7 +479,8 @@ class ReportGenerator:
 
         return sections
 
-    def _format_bb_binary_info(self, binary_name, binary_path):
+    @staticmethod
+    def _format_bb_binary_info(binary_name: str, binary_path: str) -> list[str]:
         """Format binary information for BlockBlock event.
 
         Args:
@@ -468,7 +498,8 @@ class ReportGenerator:
                 lines.append(f"    • Path: {binary_path}")
         return lines
 
-    def _format_bb_launch_service(self, path):
+    @staticmethod
+    def _format_bb_launch_service(path: str) -> list[str]:
         """Format launch service details for BlockBlock event.
 
         Args:
@@ -486,7 +517,29 @@ class ReportGenerator:
             lines.append("    • Type: Agent")
         return lines
 
-    def _format_bb_process_info(self, process_info):
+    @staticmethod
+    def _format_bb_signing_info(signing: dict[str, Any]) -> list[str]:
+        """Format the reported signing information of a BlockBlock process.
+
+        Args:
+            signing: Dictionary containing the reported signing info
+
+        Returns:
+            list: Formatted signing info lines
+        """
+        lines = [
+            "    • Signing Information:",
+            f"      - Signing ID: {signing.get('signingID', '')}",
+            f"      - Team ID: {signing.get('teamID', '')}",
+            f"      - Platform Binary: {signing.get('platformBinary', '')}",
+            f"      - CS Flags: {signing.get('csFlags', '')}",
+        ]
+        if signing.get('cdHash'):
+            lines.append(f"      - CD Hash: {signing.get('cdHash')}")
+        return lines
+
+    @staticmethod
+    def _format_bb_process_info(process_info: dict[str, Any]) -> list[str]:
         """Format process information for BlockBlock event.
 
         Args:
@@ -495,32 +548,93 @@ class ReportGenerator:
         Returns:
             list: Formatted process info lines
         """
-        lines = []
-        if process_info and any(process_info.values()):
-            lines.append("  - Process Information:")
-            if process_info.get('name'):
-                lines.append(f"    • Name: {process_info.get('name')}")
-            if process_info.get('pid'):
-                lines.append(f"    • PID: {process_info.get('pid')}")
-            if process_info.get('path'):
-                lines.append(f"    • Path: {process_info.get('path')}")
-            if process_info.get('architecture'):
-                lines.append(f"    • Architecture: {process_info.get('architecture')}")
-            if process_info.get('uid'):
-                lines.append(f"    • UID: {process_info.get('uid')}")
+        if not (process_info and any(process_info.values())):
+            return []
+        lines = ["  - Process Information:"]
+        for key, label in ReportGenerator.BB_PROCESS_FIELDS:
+            if process_info.get(key):
+                lines.append(f"    • {label}: {process_info.get(key)}")
 
-            signing = process_info.get('signing info (reported)', {})
-            if signing:
-                lines.append("    • Signing Information:")
-                lines.append(f"      - Signing ID: {signing.get('signingID', '')}")
-                lines.append(f"      - Team ID: {signing.get('teamID', '')}")
-                lines.append(f"      - Platform Binary: {signing.get('platformBinary', '')}")
-                lines.append(f"      - CS Flags: {signing.get('csFlags', '')}")
-                if signing.get('cdHash'):
-                    lines.append(f"      - CD Hash: {signing.get('cdHash')}")
+        signing = process_info.get('signing info (reported)', {})
+        if signing:
+            lines.extend(ReportGenerator._format_bb_signing_info(signing))
         return lines
 
-    def _format_blockblock_section(self, tool_events):
+    @classmethod
+    def _format_bb_persistence_event(
+        cls, event: dict[str, Any], seen_events: set[tuple[str, ...]]
+    ) -> Optional[list[str]]:
+        """Format a regular BlockBlock persistence event.
+
+        Args:
+            event: BlockBlock event dict
+            seen_events: (path, binary name) keys already reported; updated in place
+
+        Returns:
+            Formatted lines, or None if an identical event was already reported
+        """
+        details = event['event'].get('details', {})
+        timestamp = event.get('timestamp', 'Unknown')
+        path = details.get('path', '')
+        binary_name = details.get('binary_name', '')
+        binary_path = details.get('binary_path', '')
+        action = details.get('action', '')
+        event_time = details.get('timestamp', '')
+        process_info = details.get('process', {})
+
+        if not path or path == "Unknown":
+            path = cls.UNKNOWN_APPLICATION
+
+        key = (path, binary_name)
+        if key in seen_events:
+            return None
+        seen_events.add(key)
+
+        event_entry = [f"- [{timestamp}] BlockBlock allowed: {os.path.basename(path)}"]
+        event_entry.append(f"  - Path: {path}")
+        event_entry.extend(cls._format_bb_binary_info(binary_name, binary_path))
+        event_entry.extend(cls._format_bb_launch_service(path))
+        event_entry.extend(cls._format_bb_process_info(process_info))
+
+        if action:
+            event_entry.append(f"  - Action: {action}")
+        if event_time and event_time != timestamp:
+            event_entry.append(f"  - Event Time: {event_time}")
+        return event_entry
+
+    @classmethod
+    def _format_bb_events(cls, events: list[dict[str, Any]]) -> list[str]:
+        """Format the BlockBlock persistence events followed by any paste protection events."""
+        seen_events: set[tuple[str, ...]] = set()
+        persistence_events: list[str] = []
+        paste_protection_events: list[str] = []
+
+        for event in events:
+            if not isinstance(event.get('event'), dict):
+                continue
+
+            # Handle paste protection events (v2.3.0+)
+            if event['event'].get('type', 'user_action') == 'paste_protection':
+                paste_event_entry = cls._format_paste_protection_event(event)
+                if paste_event_entry:
+                    paste_protection_events.extend(paste_event_entry)
+                    paste_protection_events.append("")
+                continue
+
+            # Handle regular persistence events
+            event_entry = cls._format_bb_persistence_event(event, seen_events)
+            if event_entry is not None:
+                persistence_events.extend(event_entry)
+                persistence_events.append("")
+
+        lines = persistence_events or ["No persistence events detected"]
+
+        # Add paste protection events if any
+        if paste_protection_events:
+            lines.extend(["", "#### Paste Protection Events (v2.3.0+):", *paste_protection_events])
+        return lines
+
+    def _format_blockblock_section(self, tool_events: dict[str, list[dict[str, Any]]]) -> list[str]:
         """Format BlockBlock events section."""
         sections = [
             "",
@@ -530,72 +644,15 @@ class ReportGenerator:
         ]
 
         if "BLOCKBLOCK" in tool_events:
-            seen_events = set()
-            persistence_events = []
-            paste_protection_events = []
-
-            for event in tool_events["BLOCKBLOCK"]:
-                if isinstance(event.get('event'), dict):
-                    event_type = event['event'].get('type', 'user_action')
-
-                    # Handle paste protection events (v2.3.0+)
-                    if event_type == 'paste_protection':
-                        paste_event_entry = self._format_paste_protection_event(event)
-                        if paste_event_entry:
-                            paste_protection_events.extend(paste_event_entry)
-                            paste_protection_events.append("")
-                        continue
-
-                    # Handle regular persistence events
-                    details = event['event'].get('details', {})
-                    timestamp = event.get('timestamp', 'Unknown')
-                    path = details.get('path', '')
-                    binary_name = details.get('binary_name', '')
-                    binary_path = details.get('binary_path', '')
-                    action = details.get('action', '')
-                    event_time = details.get('timestamp', '')
-                    process_info = details.get('process', {})
-
-                    if not path or path == "Unknown":
-                        path = self.UNKNOWN_APPLICATION
-
-                    key = (path, binary_name)
-                    if key in seen_events:
-                        continue
-                    seen_events.add(key)
-
-                    event_entry = [f"- [{timestamp}] BlockBlock allowed: {os.path.basename(path)}"]
-                    event_entry.append(f"  - Path: {path}")
-                    event_entry.extend(self._format_bb_binary_info(binary_name, binary_path))
-                    event_entry.extend(self._format_bb_launch_service(path))
-                    event_entry.extend(self._format_bb_process_info(process_info))
-
-                    if action:
-                        event_entry.append(f"  - Action: {action}")
-                    if event_time and event_time != timestamp:
-                        event_entry.append(f"  - Event Time: {event_time}")
-
-                    persistence_events.extend(event_entry)
-                    persistence_events.append("")
-
-            # Add persistence events
-            if persistence_events:
-                sections.extend(persistence_events)
-            else:
-                sections.append("No persistence events detected")
-
-            # Add paste protection events if any
-            if paste_protection_events:
-                sections.append("")
-                sections.append("#### Paste Protection Events (v2.3.0+):")
-                sections.extend(paste_protection_events)
+            sections.extend(self._format_bb_events(tool_events["BLOCKBLOCK"]))
         else:
             sections.append("No BlockBlock events detected")
 
         sections.append("```")
         return sections
 
-    def _format_paste_protection_event(self, event):
+    @staticmethod
+    def _format_paste_protection_event(event: dict[str, Any]) -> list[str]:
         """Format a BlockBlock paste protection event.
 
         Args:
@@ -627,7 +684,28 @@ class ReportGenerator:
 
         return event_entry
 
-    def _format_dhs_section(self, tool_events):
+    @staticmethod
+    def _format_dhs_vt_event(details: dict[str, Any]) -> list[str]:
+        """Format one VirusTotal result for a file flagged by DHS."""
+        file_path = details.get("file_path", "unknown")
+        filename = os.path.basename(file_path) if file_path != "unknown" else "unknown"
+        status = details.get("status", "unknown")
+
+        lines = [f"File: {filename}"]
+        if status in ReportGenerator.DHS_VT_FLAGGED:
+            label, default_ratio = ReportGenerator.DHS_VT_FLAGGED[status]
+            detections = details.get("scan_results", {}).get("detection_ratio", default_ratio)
+            lines.append(f"  Status: {label} ({detections} detections)")
+            if details.get("permalink"):
+                lines.append(f"  Report URL: {details['permalink']}")
+        else:
+            lines.append(f"  Status: {status}")
+            if details.get("error"):
+                lines.append(f"  Error: {details['error']}")
+        lines.append("")
+        return lines
+
+    def _format_dhs_section(self, tool_events: dict[str, list[dict[str, Any]]]) -> list[str]:
         """Format DHS events section."""
         sections = [
             "",
@@ -636,16 +714,10 @@ class ReportGenerator:
         ]
 
         if "DHS" in tool_events:
-            dhs_findings = []
-            for event in tool_events["DHS"]:
-                processed_dhs = self._process_dhs_data(event)
-                if processed_dhs and processed_dhs != "No DHS findings detected":
-                    dhs_findings.append(processed_dhs)
-
-            if dhs_findings:
-                sections.extend(dhs_findings)
-            else:
-                sections.append("No security issues detected by DHS")
+            processed = (self._process_dhs_data(event) for event in tool_events["DHS"])
+            no_findings = ("No DHS findings detected", OutputParser.NO_DHS_ISSUES)
+            dhs_findings = [finding for finding in processed if finding and finding not in no_findings]
+            sections.extend(dhs_findings or [OutputParser.NO_DHS_ISSUES])
         else:
             sections.append("No DHS scan results available")
         sections.append("```")
@@ -660,44 +732,63 @@ class ReportGenerator:
                 "### DHS VirusTotal Analysis",
                 "```"
             ])
-
             for event in dhs_vt_events:
-                details = event.get("details", {})
-                file_path = details.get("file_path", "unknown")
-                filename = os.path.basename(file_path) if file_path != "unknown" else "unknown"
-                status = details.get("status", "unknown")
-
-                if status == "clean":
-                    detections = details.get("scan_results", {}).get("detection_ratio", "0/0")
-                    sections.append(f"File: {filename}")
-                    sections.append(f"  Status: ✅ CLEAN ({detections} detections)")
-                    if details.get("permalink"):
-                        sections.append(f"  Report URL: {details['permalink']}")
-                elif status == "malicious":
-                    detections = details.get("scan_results", {}).get("detection_ratio", "unknown")
-                    sections.append(f"File: {filename}")
-                    sections.append(f"  Status: ⚠️ MALICIOUS ({detections} detections)")
-                    if details.get("permalink"):
-                        sections.append(f"  Report URL: {details['permalink']}")
-                elif status == "suspicious":
-                    detections = details.get("scan_results", {}).get("detection_ratio", "unknown")
-                    sections.append(f"File: {filename}")
-                    sections.append(f"  Status: ⚠️ SUSPICIOUS ({detections} detections)")
-                    if details.get("permalink"):
-                        sections.append(f"  Report URL: {details['permalink']}")
-                else:
-                    sections.append(f"File: {filename}")
-                    sections.append(f"  Status: {status}")
-                    if details.get("error"):
-                        sections.append(f"  Error: {details['error']}")
-
-                sections.append("")
-
+                sections.extend(self._format_dhs_vt_event(event.get("details", {})))
             sections.append("```")
 
         return sections
 
-    def _format_lulu_section(self, tool_events):
+    @classmethod
+    def _format_lulu_dict_event(
+        cls, timestamp: str, details: dict[str, Any], seen_events: set[tuple[str, ...]]
+    ) -> list[str]:
+        """Format a structured LuLu event, or nothing if the same app/connection was already reported."""
+        app_path = details.get('app_path', '')
+        action = details.get('action', 'unknown')
+        connection = details.get('connection', '')
+
+        key = (app_path, connection)
+        if key in seen_events:
+            return []
+        seen_events.add(key)
+
+        app_name = os.path.basename(app_path) if app_path else cls.UNKNOWN_APPLICATION
+        event_entry = [f"- [{timestamp}] LuLu {action}: {app_name}"]
+        if app_path:
+            event_entry.append(f"  - Application Path: {app_path}")
+        if connection:
+            event_entry.append(f"  - Network Connection: {connection}")
+        event_entry.append("")
+        return event_entry
+
+    @staticmethod
+    def _format_lulu_text_event(timestamp: str, raw_event: str, seen_events: set[tuple[str, ...]]) -> list[str]:
+        """Format a raw-text LuLu event, or nothing if the same timestamp/app was already reported."""
+        app_match = re.search(r'for ([^,]+)', raw_event)
+        app_path = app_match.group(1).strip() if app_match else ''
+
+        key = (timestamp, app_path)
+        if key in seen_events:
+            return []
+        seen_events.add(key)
+        return [f"- [{timestamp}] {raw_event}", ""]
+
+    @classmethod
+    def _format_lulu_events(cls, events: list[dict[str, Any]]) -> list[str]:
+        """Format the LuLu events, skipping duplicates."""
+        lulu_events: list[str] = []
+        seen_events: set[tuple[str, ...]] = set()
+
+        for event in events:
+            raw_event = event.get('event')
+            timestamp = event.get('timestamp', 'Unknown')
+            if raw_event and isinstance(raw_event, dict):
+                lulu_events.extend(cls._format_lulu_dict_event(timestamp, raw_event['details'], seen_events))
+            elif raw_event and isinstance(raw_event, str):
+                lulu_events.extend(cls._format_lulu_text_event(timestamp, raw_event, seen_events))
+        return lulu_events
+
+    def _format_lulu_section(self, tool_events: dict[str, list[dict[str, Any]]]) -> list[str]:
         """Format LuLu network events section.
 
         LuLu v4.2.1+ Features:
@@ -714,58 +805,90 @@ class ReportGenerator:
             "```"
         ]
 
-        if "LULU" in tool_events and tool_events["LULU"]:
-            lulu_events = []
-            seen_events = set()
-
-            for event in tool_events["LULU"]:
-                if event.get('event') and isinstance(event['event'], dict):
-                    details = event['event']['details']
-                    timestamp = event.get('timestamp', 'Unknown')
-                    app_path = details.get('app_path', '')
-                    action = details.get('action', 'unknown')
-                    connection = details.get('connection', '')
-
-                    key = (app_path, connection)
-                    if key in seen_events:
-                        continue
-                    seen_events.add(key)
-
-                    app_name = os.path.basename(app_path) if app_path else self.UNKNOWN_APPLICATION
-                    event_entry = [f"- [{timestamp}] LuLu {action}: {app_name}"]
-                    if app_path:
-                        event_entry.append(f"  - Application Path: {app_path}")
-                    if connection:
-                        event_entry.append(f"  - Network Connection: {connection}")
-
-                    lulu_events.extend(event_entry)
-                    lulu_events.append("")
-
-                elif event.get('event') and isinstance(event['event'], str):
-                    timestamp = event.get('timestamp', 'Unknown')
-                    raw_event = event['event']
-
-                    app_match = re.search(r'for ([^,]+)', raw_event)
-                    app_path = app_match.group(1).strip() if app_match else ''
-
-                    key = (timestamp, app_path)
-                    if key in seen_events:
-                        continue
-                    seen_events.add(key)
-
-                    lulu_events.append(f"- [{timestamp}] {raw_event}")
-                    lulu_events.append("")
-
-            if lulu_events:
-                sections.extend(lulu_events)
-            else:
-                sections.append("No network connection events detected")
-        else:
-            sections.append("No network connection events detected")
+        events = tool_events.get("LULU")
+        lulu_events = self._format_lulu_events(events) if events else []
+        sections.extend(lulu_events or ["No network connection events detected"])
         sections.append("```")
         return sections
 
-    def _format_xprotect_section(self, tool_events):
+    @staticmethod
+    def _format_xprotect_malware(event: dict[str, Any], timestamp: str) -> list[str]:
+        """Format an XProtect malware detection event."""
+        threat_name = event.get('threat_name', 'Unknown')
+        file_path = event.get('file_path', 'Unknown')
+        event_entry = [f"- [{timestamp}] 🚨 XProtect MALWARE DETECTED: {threat_name}"]
+        if file_path != 'Unknown':
+            event_entry.append(f"  - File: {file_path}")
+        return event_entry
+
+    @staticmethod
+    def _format_xprotect_quarantine(event: dict[str, Any], timestamp: str) -> list[str]:
+        """Format an XProtect quarantine action event."""
+        file_path = event.get('file_path', 'Unknown')
+        action = event.get('action', 'quarantined')
+        event_entry = [f"- [{timestamp}] 🔒 XProtect {action}: {os.path.basename(file_path)}"]
+        if file_path != 'Unknown':
+            event_entry.append(f"  - File: {file_path}")
+        return event_entry
+
+    @staticmethod
+    def _format_xprotect_update(event: dict[str, Any], timestamp: str) -> list[str]:
+        """Format an XProtect update event."""
+        event_entry = [f"- [{timestamp}] ⬇️ XProtect update detected"]
+        update_info = event.get('update_info', '')
+        if update_info:
+            event_entry.append(f"  - Update: {update_info}")
+        return event_entry
+
+    @staticmethod
+    def _format_xprotect_scan(event: dict[str, Any], timestamp: str) -> list[str]:
+        """Format an XProtect scan event."""
+        scan_type = event.get('scan_type', 'scan')
+        event_entry = [f"- [{timestamp}] 🔍 XProtect {scan_type} performed"]
+        scan_target = event.get('scan_target', '')
+        if scan_target:
+            event_entry.append(f"  - Target: {scan_target}")
+        return event_entry
+
+    @staticmethod
+    def _format_xprotect_activity(event: dict[str, Any], timestamp: str) -> list[str]:
+        """Format any other XProtect event."""
+        activity = event.get('activity', 'activity detected')
+        return [f"- [{timestamp}] XProtect {activity}"]
+
+    @classmethod
+    def _format_xprotect_events(cls, events: list[dict[str, Any]]) -> list[str]:
+        """Format the XProtect events, skipping duplicates and events that can't be processed."""
+        handlers = {
+            'malware_detection': cls._format_xprotect_malware,
+            'quarantine_action': cls._format_xprotect_quarantine,
+            'update': cls._format_xprotect_update,
+            'scan': cls._format_xprotect_scan,
+        }
+        xprotect_events: list[str] = []
+        seen_events: set[tuple[str, ...]] = set()
+
+        for event in events:
+            try:
+                timestamp = event.get('timestamp', 'Unknown')
+                event_type = event.get('event_type', 'Unknown')
+
+                key = (timestamp, event_type, event.get('file_path', ''), event.get('threat_name', ''))
+                if key in seen_events:
+                    continue
+                seen_events.add(key)
+
+                handler = handlers.get(event_type, cls._format_xprotect_activity)
+                xprotect_events.extend(handler(event, timestamp))
+                xprotect_events.append("")
+
+            except Exception:
+                logger.exception("Error processing XProtect event")
+
+        return xprotect_events
+
+    @classmethod
+    def _format_xprotect_section(cls, tool_events: dict[str, list[dict[str, Any]]]) -> list[str]:
         """Format XProtect events section."""
         sections = [
             "",
@@ -773,94 +896,20 @@ class ReportGenerator:
             "```"
         ]
 
-        if "XPROTECT" in tool_events and tool_events["XPROTECT"]:
-            xprotect_events = []
-            seen_events = set()
-
-            for event in tool_events["XPROTECT"]:
-                try:
-                    timestamp = event.get('timestamp', 'Unknown')
-                    event_type = event.get('event_type', 'Unknown')
-
-                    key = (timestamp, event_type, event.get('file_path', ''), event.get('threat_name', ''))
-                    if key in seen_events:
-                        continue
-                    seen_events.add(key)
-
-                    if event_type == 'malware_detection':
-                        threat_name = event.get('threat_name', 'Unknown')
-                        file_path = event.get('file_path', 'Unknown')
-                        event_entry = [f"- [{timestamp}] 🚨 XProtect MALWARE DETECTED: {threat_name}"]
-                        if file_path != 'Unknown':
-                            event_entry.append(f"  - File: {file_path}")
-
-                    elif event_type == 'quarantine_action':
-                        file_path = event.get('file_path', 'Unknown')
-                        action = event.get('action', 'quarantined')
-                        event_entry = [f"- [{timestamp}] 🔒 XProtect {action}: {os.path.basename(file_path)}"]
-                        if file_path != 'Unknown':
-                            event_entry.append(f"  - File: {file_path}")
-
-                    elif event_type == 'update':
-                        event_entry = [f"- [{timestamp}] ⬇️ XProtect update detected"]
-                        update_info = event.get('update_info', '')
-                        if update_info:
-                            event_entry.append(f"  - Update: {update_info}")
-
-                    elif event_type == 'scan':
-                        scan_type = event.get('scan_type', 'scan')
-                        event_entry = [f"- [{timestamp}] 🔍 XProtect {scan_type} performed"]
-                        scan_target = event.get('scan_target', '')
-                        if scan_target:
-                            event_entry.append(f"  - Target: {scan_target}")
-
-                    else:
-                        activity = event.get('activity', 'activity detected')
-                        event_entry = [f"- [{timestamp}] XProtect {activity}"]
-
-                    xprotect_events.extend(event_entry)
-                    xprotect_events.append("")
-
-                except Exception as e:
-                    logger.error(f"Error processing XProtect event: {e}")
-                    continue
-
-            if xprotect_events:
-                sections.extend(xprotect_events)
-            else:
-                sections.append("No XProtect events detected")
-        else:
-            sections.append("No XProtect events detected")
+        events = tool_events.get("XPROTECT")
+        xprotect_events = cls._format_xprotect_events(events) if events else []
+        sections.extend(xprotect_events or ["No XProtect events detected"])
         sections.append("```")
         return sections
 
-    def _format_ransomwhere_section(self, tool_events):
-        """Format RansomWhere events section with each event listed separately.
-
-        Supports v1.9.0+ streaming events and v2.0+ Endpoint Security framework events.
-        """
-        sections = [
-            "",
-            "### RANSOMWHERE",
-            "```"
-        ]
-
-        if "RANSOMWHERE" not in tool_events or not tool_events["RANSOMWHERE"]:
-            sections.append("No ransomware detection events detected")
-            sections.append("```")
-            return sections
-
-        # Extract only alert response events
-        alert_events = [
-            event for event in tool_events["RANSOMWHERE"]
-            if isinstance(event.get('event'), dict)
-            and event['event'].get('type') == 'alert_response'
-        ]
-
-        # De-duplicate alerts with identical content (same path, action, args, encrypted files)
+    @staticmethod
+    def _unique_ransomwhere_alerts(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Alert response events, de-duplicated (same path, action, args, encrypted files)."""
         seen_keys = set()
         unique_alerts = []
-        for event in alert_events:
+        for event in events:
+            if not (isinstance(event.get('event'), dict) and event['event'].get('type') == 'alert_response'):
+                continue
             details = event['event'].get('details', {})
             key = (
                 details.get('path', ''),
@@ -871,74 +920,95 @@ class ReportGenerator:
             if key not in seen_keys:
                 seen_keys.add(key)
                 unique_alerts.append(event)
-        alert_events = unique_alerts
+        return unique_alerts
 
-        # --- Alert Events ---
+    @staticmethod
+    def _format_ransomwhere_files(encrypted_files: list[str], encrypted_count: int) -> list[str]:
+        """Format the (capped) list of encrypted files of a RansomWhere alert."""
+        if encrypted_count <= 0:
+            return []
+        lines = [f"  Encrypted Files ({encrypted_count}):"]
+        lines.extend(f"    • {file_path}" for file_path in encrypted_files[:20])
+        if len(encrypted_files) > 20:
+            lines.append(f"    ... and {len(encrypted_files) - 20} more")
+        return lines
+
+    @staticmethod
+    def _format_ransomwhere_ancestors(ancestors: list[dict[str, Any]]) -> list[str]:
+        """Format the process ancestors of a RansomWhere alert."""
+        if not ancestors:
+            return []
+        lines = ["  Process Ancestors:"]
+        for anc in ancestors:
+            name = anc.get('name', 'Unknown')
+            anc_pid = anc.get('pid', '?')
+            index = anc.get('index', '?')
+            lines.append(f"    [{index}] {name} (PID: {anc_pid})")
+        return lines
+
+    @classmethod
+    def _format_ransomwhere_alert(cls, idx: int, event: dict[str, Any]) -> list[str]:
+        """Format one RansomWhere alert response event."""
+        details = event['event'].get('details', {})
+        user_action = details.get('user_action', 'unknown')
+        message = details.get('message', '')
+        pid = details.get('pid')
+        pid_version = details.get('pidVersion')
+        args = details.get('args', [])
+
+        if user_action == "allow":
+            action_emoji = "✅"
+        elif user_action in ("block", "terminate"):
+            action_emoji = "🚫"
+        else:
+            action_emoji = "⚠️"
+
+        lines = [
+            f"\nRansomWhere Alert #{idx}",
+            f"  Timestamp: {event.get('timestamp', 'Unknown')}",
+            f"  {action_emoji} User {user_action}ed application",
+            f"  Severity: {details.get('severity', 'medium')}",
+        ]
+        if message:
+            lines.append(f"  Message: {message}")
+        lines.append(f"  Path: {details.get('path', 'Unknown')}")
+        if pid is not None:
+            lines.append(f"  PID: {pid}")
+        if pid_version is not None:
+            lines.append(f"  PID Version: {pid_version}")
+        if args:
+            lines.append("  Arguments:")
+            lines.extend(f"    • {arg}" for arg in args)
+
+        lines.extend(cls._format_ransomwhere_files(
+            details.get('encryptedFiles', []), details.get('encrypted_file_count', 0)))
+        lines.extend(cls._format_ransomwhere_ancestors(details.get('processAncestors', [])))
+        return lines
+
+    @classmethod
+    def _format_ransomwhere_section(cls, tool_events: dict[str, list[dict[str, Any]]]) -> list[str]:
+        """Format RansomWhere events section with each event listed separately.
+
+        Supports v1.9.0+ streaming events and v2.0+ Endpoint Security framework events.
+        """
+        sections = [
+            "",
+            "### RANSOMWHERE",
+            "```"
+        ]
+
+        alert_events = cls._unique_ransomwhere_alerts(tool_events.get("RANSOMWHERE") or [])
         if alert_events:
             for idx, event in enumerate(alert_events, 1):
-                details = event['event'].get('details', {})
-                timestamp = event.get('timestamp', 'Unknown')
-                user_action = details.get('user_action', 'unknown')
-                severity = details.get('severity', 'medium')
-                app_path = details.get('path', 'Unknown')
-                message = details.get('message', '')
-                pid = details.get('pid')
-                pid_version = details.get('pidVersion')
-                args = details.get('args', [])
-                encrypted_files = details.get('encryptedFiles', [])
-                encrypted_count = details.get('encrypted_file_count', 0)
-                ancestors = details.get('processAncestors', [])
-
-                if user_action == "allow":
-                    action_emoji = "✅"
-                elif user_action in ("block", "terminate"):
-                    action_emoji = "🚫"
-                else:
-                    action_emoji = "⚠️"
-
-                sections.append(f"\nRansomWhere Alert #{idx}")
-                sections.append(f"  Timestamp: {timestamp}")
-                sections.append(f"  {action_emoji} User {user_action}ed application")
-                sections.append(f"  Severity: {severity}")
-
-                if message:
-                    sections.append(f"  Message: {message}")
-
-                sections.append(f"  Path: {app_path}")
-
-                if pid is not None:
-                    sections.append(f"  PID: {pid}")
-                if pid_version is not None:
-                    sections.append(f"  PID Version: {pid_version}")
-
-                if args:
-                    sections.append("  Arguments:")
-                    for arg in args:
-                        sections.append(f"    • {arg}")
-
-                if encrypted_count > 0:
-                    sections.append(f"  Encrypted Files ({encrypted_count}):")
-                    display_files = encrypted_files[:20] if len(encrypted_files) > 20 else encrypted_files
-                    for file_path in display_files:
-                        sections.append(f"    • {file_path}")
-                    if len(encrypted_files) > 20:
-                        sections.append(f"    ... and {len(encrypted_files) - 20} more")
-
-                if ancestors:
-                    sections.append("  Process Ancestors:")
-                    for anc in ancestors:
-                        name = anc.get('name', 'Unknown')
-                        anc_pid = anc.get('pid', '?')
-                        index = anc.get('index', '?')
-                        sections.append(f"    [{index}] {name} (PID: {anc_pid})")
-
-        if not alert_events:
+                sections.extend(cls._format_ransomwhere_alert(idx, event))
+        else:
             sections.append("No ransomware detection events detected")
 
         sections.append("```")
         return sections
 
-    def _format_oversight_section(self, tool_events):
+    @staticmethod
+    def _format_oversight_section(tool_events: dict[str, list[dict[str, Any]]]) -> list[str]:
         """Format OverSight events section."""
         sections = [
             "",
@@ -955,7 +1025,8 @@ class ReportGenerator:
         sections.append("```")
         return sections
 
-    def _format_reikey_section(self, tool_events):
+    @staticmethod
+    def _format_reikey_section(tool_events: dict[str, list[dict[str, Any]]]) -> list[str]:
         """Format ReiKey events section."""
         sections = [
             "",
@@ -972,7 +1043,7 @@ class ReportGenerator:
         sections.append("```")
         return sections
 
-    def _format_login_item_details(self, item):
+    def _format_login_item_details(self, item: dict[str, Any]) -> list[str]:
         """Format details for a single login item.
 
         Args:
@@ -996,7 +1067,8 @@ class ReportGenerator:
         lines.append("")
         return lines
 
-    def _categorize_login_items(self, login_items):
+    @staticmethod
+    def _categorize_login_items(login_items: list[Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[Any]]:
         """Categorize login items into managed, non-managed, and file changes.
 
         Args:
@@ -1020,7 +1092,30 @@ class ReportGenerator:
 
         return managed_items, non_managed_items, file_changes
 
-    def _format_login_items_section(self):
+    def _format_login_item_groups(self, login_items: list[Any]) -> list[str]:
+        """Format login items grouped as managed, non-managed and file system changes."""
+        managed_items, non_managed_items, file_changes = self._categorize_login_items(login_items)
+        lines: list[str] = []
+
+        # Display managed items first
+        for item in managed_items:
+            lines.extend(self._format_login_item_details(item))
+
+        # Display non-managed BTM items
+        if non_managed_items:
+            lines.append("")
+            lines.append("Non-Managed Login Items:")
+            for item in non_managed_items:
+                lines.extend(self._format_login_item_details(item))
+
+        # Display file system changes
+        if file_changes:
+            lines.append("")
+            lines.append("File System Changes:")
+            lines.extend(f"- {item}" for item in file_changes)
+        return lines
+
+    def _format_login_items_section(self) -> list[str]:
         """Format Managed Login Items section."""
         sections = [
             "",
@@ -1028,41 +1123,29 @@ class ReportGenerator:
             "```"
         ]
 
+        login_items = []
         if "system_changes" in self.report_data:
             login_items = self.report_data["system_changes"].get("login_items", [])
-            if isinstance(login_items, list) and login_items:
-                # Separate managed and non-managed items
-                managed_items, non_managed_items, file_changes = self._categorize_login_items(login_items)
-
-                # Display managed items first
-                if managed_items:
-                    for item in managed_items:
-                        sections.extend(self._format_login_item_details(item))
-
-                # Display non-managed BTM items
-                if non_managed_items:
-                    sections.append("")
-                    sections.append("Non-Managed Login Items:")
-                    for item in non_managed_items:
-                        sections.extend(self._format_login_item_details(item))
-
-                # Display file system changes
-                if file_changes:
-                    sections.append("")
-                    sections.append("File System Changes:")
-                    for item in file_changes:
-                        sections.append(f"- {item}")
-
-                if not managed_items and not non_managed_items and not file_changes:
-                    sections.append(self.NO_LOGIN_ITEMS_CHANGES)
-            else:
-                sections.append(self.NO_LOGIN_ITEMS_CHANGES)
+        if isinstance(login_items, list) and login_items:
+            sections.extend(self._format_login_item_groups(login_items))
         else:
             sections.append(self.NO_LOGIN_ITEMS_CHANGES)
         sections.append("```")
         return sections
 
-    def _format_notification_changes_section(self):
+    @staticmethod
+    def _format_notification_group(base_id: str, app_changes: list[dict[str, Any]]) -> list[str]:
+        """Format the notification changes of one application."""
+        lines = [f"\nApplication: {base_id}"]
+        for change in app_changes:
+            lines.append(f"  - {change['details']}")
+            if change.get('path'):
+                lines.append(f"    Path: {change['path']}")
+            if change.get('type') == 'activity':
+                lines.append(f"    Last notification: {change['last_notification']}")
+        return lines
+
+    def _format_notification_changes_section(self) -> list[str]:
         """Format Notification Changes section."""
         sections = [
             "",
@@ -1070,37 +1153,25 @@ class ReportGenerator:
             "```"
         ]
 
+        notifications = []
         if "system_changes" in self.report_data:
             notifications = self.report_data["system_changes"].get("notifications", [])
-            if isinstance(notifications, list) and notifications:
-                # Group changes by bundle ID base
-                grouped_changes = {}
-                for change in notifications:
-                    base_id = '.'.join(change['bundle_id'].split('.')[:3])
-                    if base_id not in grouped_changes:
-                        grouped_changes[base_id] = []
-                    grouped_changes[base_id].append(change)
+        if isinstance(notifications, list) and notifications:
+            # Group changes by bundle ID base
+            grouped_changes: dict[str, list[dict[str, Any]]] = {}
+            for change in notifications:
+                base_id = '.'.join(change['bundle_id'].split('.')[:3])
+                grouped_changes.setdefault(base_id, []).append(change)
 
-                # Output changes grouped by application
-                for base_id, app_changes in grouped_changes.items():
-                    sections.append(f"\nApplication: {base_id}")
-                    for change in app_changes:
-                        sections.append(f"  - {change['details']}")
-                        if change.get('path'):
-                            sections.append(f"    Path: {change['path']}")
-                        if change.get('type') == 'activity':
-                            sections.append(
-                                f"    Last notification: "
-                                f"{change['last_notification']}"
-                            )
-            else:
-                sections.append("No notification changes detected")
+            # Output changes grouped by application
+            for base_id, app_changes in grouped_changes.items():
+                sections.extend(self._format_notification_group(base_id, app_changes))
         else:
             sections.append("No notification changes detected")
         sections.append("```")
         return sections
 
-    def _format_uninstall_results_section(self):
+    def _format_uninstall_results_section(self) -> list[str]:
         """Format Uninstall Results section."""
         sections = [
             "",
@@ -1116,7 +1187,69 @@ class ReportGenerator:
         sections.append("```")
         return sections
 
-    def _format_code_signing_section(self):
+    @staticmethod
+    def _format_uninstall_leftovers(analysis: dict[str, Any]) -> list[str]:
+        """Format the uninstall method, verdict, leftovers and other changes."""
+        icons = {"high": "🔴", "medium": "🟠"}
+        lines = ["```", f"uninstall_method: {analysis.get('uninstall_method')}",
+                 *wrap_text(str(analysis.get('method_description', '')), indent="  "), ""]
+        leftovers = analysis.get("leftovers", [])
+        if leftovers:
+            lines.append(f"Result: INCOMPLETE - {len(leftovers)} leftover item(s):")
+        elif analysis.get("fully_uninstalled") is None:
+            lines.append("Result: COULD NOT VERIFY - a snapshot was incomplete, so a clean uninstall "
+                         "can't be confirmed")
+        else:
+            lines.append("Result: complete - nothing the title added remains outside users' home folders")
+        lines.extend(f"{GAP_MARKER}{gap}" for gap in analysis.get("verification_gaps", []))
+        for item in leftovers:
+            severity = item.get("severity", "medium")
+            lines.append(f"{icons.get(severity, '🟠')} [{severity.upper()}] leftover {item.get('kind')}: "
+                         f"{item.get('path')} ({item.get('source')})")
+        if analysis.get("other_changes_total"):
+            lines.extend(["", f"Other changes during the test not attributed to the title "
+                              f"({analysis['other_changes_total']}, review manually):"])
+            lines.extend(f"  - {i.get('kind')}: {i.get('path')}" for i in analysis.get("other_changes", [])[:15])
+        lines.append("```")
+        return lines
+
+    @staticmethod
+    def _format_uninstall_scripts(suggested: dict[str, Any]) -> list[str]:
+        """Format the suggested pre/post-uninstall scripts and anything needing manual removal."""
+        notes = ["Generated from the leftovers above - review before use.",
+                 "Add to the pkginfo as preuninstall_script / postuninstall_script."]
+        if suggested.get("saved"):
+            notes += ["", "Saved to:", *[f"  {path}" for path in suggested["saved"]]]
+        if suggested.get("manual"):
+            notes += ["", "Needs manual removal (not safe to script):", *[f"  - {i}" for i in suggested["manual"]]]
+        lines = ["", "### Suggested Uninstall Scripts", *text_block(*notes)]
+        for key in ("preuninstall_script", "postuninstall_script"):
+            if suggested.get(key):
+                lines.extend(["", f"#### {key}", "```zsh", suggested[key].rstrip(), "```"])
+        return lines
+
+    def _format_uninstall_verification_section(self) -> list[str]:
+        """Format Uninstall Verification section: does the uninstall_method really remove the title?"""
+        analysis = self.report_data.get("uninstall_analysis")
+        if not analysis:
+            return []
+        sections = ["", "## Uninstall Verification"]
+        if "error" in analysis:
+            sections.extend(text_block(f"❌ Uninstall verification failed: {analysis['error']}"))
+            return sections
+        sections.extend(self._format_uninstall_leftovers(analysis))
+        ai = analysis.get("ai_review", {})
+        sections.extend(["", "### AI Uninstall Review (on-device)"])
+        if ai.get("status") == "ok":
+            sections.extend(ai_block("AI-generated - advisory only; the leftovers above come from the snapshots.",
+                                     ai.get("text", "")))
+        else:
+            sections.extend(text_block(f"Not available: {ai.get('reason', ai.get('status', 'unknown'))}"))
+        if analysis.get("suggested"):
+            sections.extend(self._format_uninstall_scripts(analysis["suggested"]))
+        return sections
+
+    def _format_code_signing_section(self) -> list[str]:
         """Format Code Signing Results section."""
         sections = [
             "",
@@ -1140,7 +1273,8 @@ class ReportGenerator:
         sections.append("```")
         return sections
 
-    def _format_profile_app_name(self, profile):
+    @staticmethod
+    def _format_profile_app_name(profile: dict[str, Any]) -> str:
         """Format application name for a configuration profile.
 
         Args:
@@ -1156,53 +1290,73 @@ class ReportGenerator:
         else:
             return "Application: Unknown"
 
-    def _format_profile_details(self, profile, payload):
-        """Format profile-specific details based on type.
-
-        Args:
-            profile: Dictionary containing profile information
-            payload: Payload content dictionary
-
-        Returns:
-            list: Formatted profile detail lines
-        """
-        lines = []
+    def _format_profile_details(self, profile: dict[str, Any], payload: dict[str, Any]) -> list[str]:
+        """Format profile-specific details based on type."""
         profile_type = profile['type']
+        # Screen Recording shares PayloadType with PPPC — check profile_type first
+        dispatch: dict[str, Any] = {
+            'Screen Recording': self._fmt_screen_recording,
+            'System Extensions': self._fmt_extensions,
+            'Kernel Extensions': self._fmt_extensions,
+            'Notifications': self._fmt_notifications,
+            'Managed Login Items': self._fmt_login_items,
+            'File Provider Auto-Enablement': self._fmt_file_provider,
+        }
+        handler = dispatch.get(profile_type)
+        if handler:
+            return handler(payload)
+        if payload.get('PayloadType') == 'com.apple.TCC.configuration-profile-policy':
+            return self._fmt_pppc(payload)
+        return []
 
-        if profile_type == 'PPPC':
-            services = payload.get('Services', {})
-            if services:
-                lines.append("PPPC Services:")
-                for service, items in services.items():
-                    lines.append(f"  - {service}: {len(items)} item(s)")
+    @staticmethod
+    def _fmt_screen_recording(payload: dict[str, Any]) -> list[str]:
+        services = payload.get('Services', {})
+        items = services.get('ScreenCapture', [])
+        return [f"Bundle ID: {items[0].get('Identifier', '')}"] if items else []
 
-        elif profile_type in ['System Extensions', 'Kernel Extensions']:
-            team_ids = payload.get('AllowedTeamIdentifiers', [])
-            if team_ids:
-                lines.append(f"Allowed Team IDs: {', '.join(team_ids)}")
-
-        elif profile_type == 'Notifications':
-            notification_settings = payload.get('NotificationSettings', [])
-            if notification_settings:
-                bundle_id = notification_settings[0].get('BundleIdentifier', '')
-                lines.append(f"Bundle ID: {bundle_id}")
-
-        elif profile_type == 'Screen Recording':
-            services = payload.get('Services', {})
-            if 'ScreenCapture' in services:
-                items = services['ScreenCapture']
-                if items:
-                    lines.append(f"Bundle ID: {items[0].get('Identifier', '')}")
-
-        elif profile_type == 'Managed Login Items':
-            managed_items = payload.get('ManagedLoginItems', [])
-            lines.append(f"Login Items: {len(managed_items)} item(s)")
-            for item in managed_items:
-                lines.append(f"  - {item.get('BundleIdentifier', '')}")
-
+    @staticmethod
+    def _fmt_pppc(payload: dict[str, Any]) -> list[str]:
+        services = payload.get('Services', {})
+        if not services:
+            return []
+        lines = ["PPPC Services:"]
+        for service, items in services.items():
+            lines.append(f"  - {service}: {len(items)} item(s)")
         return lines
 
-    def _format_configuration_profiles_section(self):
+    @staticmethod
+    def _fmt_extensions(payload: dict[str, Any]) -> list[str]:
+        team_ids = payload.get('AllowedTeamIdentifiers', [])
+        return [f"Allowed Team IDs: {', '.join(team_ids)}"] if team_ids else []
+
+    @staticmethod
+    def _fmt_notifications(payload: dict[str, Any]) -> list[str]:
+        notification_settings = payload.get('NotificationSettings', [])
+        if not notification_settings:
+            return []
+        bundle_id = notification_settings[0].get('BundleIdentifier', '')
+        return [f"Bundle ID: {bundle_id}"]
+
+    @staticmethod
+    def _fmt_login_items(payload: dict[str, Any]) -> list[str]:
+        managed_items = payload.get('ManagedLoginItems', [])
+        lines = [f"Login Items: {len(managed_items)} item(s)"]
+        for item in managed_items:
+            lines.append(f"  - {item.get('BundleIdentifier', '')}")
+        return lines
+
+    @staticmethod
+    def _fmt_file_provider(payload: dict[str, Any]) -> list[str]:
+        domains = payload.get('ManagementDomainAutoEnablementList', [])
+        if not domains:
+            return []
+        lines = [f"Auto-Enabled Domains: {len(domains)} item(s)"]
+        for domain in domains:
+            lines.append(f"  - {domain}")
+        return lines
+
+    def _format_configuration_profiles_section(self) -> list[str]:
         """Format Configuration Profiles section."""
         sections = [
             "",
@@ -1245,7 +1399,8 @@ class ReportGenerator:
 
         return sections
 
-    def _format_pkg_basic_info(self, pkg_name, pkg_info, dmg_info):
+    @staticmethod
+    def _format_pkg_basic_info(pkg_name: str, pkg_info: dict[str, Any], dmg_info: dict[str, Any]) -> list[str]:
         """Format basic package information.
 
         Args:
@@ -1267,7 +1422,12 @@ class ReportGenerator:
             lines.append(f"  DMG Source: {dmg_info.get('name', 'unknown')}")
         return lines
 
-    def _format_pkg_components(self, components, deprecated_deps, critical_issues):
+    @staticmethod
+    def _format_pkg_components(
+        components: list[dict[str, Any]],
+        deprecated_deps: list[dict[str, Any]],
+        critical_issues: list[dict[str, Any]],
+    ) -> list[str]:
         """Format component information for distribution packages.
 
         Args:
@@ -1299,7 +1459,8 @@ class ReportGenerator:
 
         return lines
 
-    def _format_pkg_deprecated_deps(self, deprecated_deps):
+    @staticmethod
+    def _format_pkg_deprecated_deps(deprecated_deps: list[dict[str, Any]]) -> list[str]:
         """Format deprecated dependencies.
 
         Args:
@@ -1321,7 +1482,8 @@ class ReportGenerator:
                     lines.append(f"    - {script}: {shebang}")
         return lines
 
-    def _format_pkg_critical_issues(self, critical_issues):
+    @staticmethod
+    def _format_pkg_critical_issues(critical_issues: list[dict[str, Any]]) -> list[str]:
         """Format critical issues.
 
         Args:
@@ -1344,7 +1506,8 @@ class ReportGenerator:
                     lines.append(f"    - {script}: {description}{component_info}")
         return lines
 
-    def _format_pkg_python_usage(self, python_usage):
+    @staticmethod
+    def _format_pkg_python_usage(python_usage: list[dict[str, Any]]) -> list[str]:
         """Format Python usage information.
 
         Args:
@@ -1363,7 +1526,7 @@ class ReportGenerator:
                 lines.append(f"    - {script}{component_info}")
         return lines
 
-    def _format_package_analysis_section(self):
+    def _format_package_analysis_section(self) -> list[str]:
         """Format Package Analysis section."""
         sections = []
 
@@ -1417,7 +1580,61 @@ class ReportGenerator:
 
         return sections
 
-    def _format_virustotal_network_section(self, tool_events):
+    @staticmethod
+    def _vt_network_action_line(status: str, scan_results: dict[str, Any]) -> Optional[str]:
+        """The action line for a network scan result, or None if the status needs none."""
+        malicious = scan_results.get('malicious', 0)
+        suspicious = scan_results.get('suspicious', 0)
+        line = None
+        if status == 'malicious' and malicious > 0:
+            line = f"  - ⚠️  Action required: Investigate connection flagged by {malicious} vendor(s)"
+        elif status == 'suspicious' and suspicious > 0:
+            line = f"  - ⚠️  Action required: Review connection flagged by {suspicious} vendor(s)"
+        elif status == 'clean':
+            line = "  - ✅ Connection appears clean (not flagged by any vendors)"
+        return line
+
+    @classmethod
+    def _format_vt_network_event(cls, event: dict[str, Any], details: dict[str, Any]) -> list[str]:
+        """Format one VirusTotal network scan event."""
+        lines = [f"- [{event.get('timestamp', 'Unknown')}] {event.get('event', '')}"]
+
+        # Add additional details if available
+        if details:
+            action_line = cls._vt_network_action_line(details.get('status', 'unknown'), details.get('scan_results', {}))
+            if action_line:
+                lines.append(action_line)
+
+            # Add permalink if available
+            permalink = details.get('permalink')
+            if permalink:
+                lines.append(f"  - Report: {permalink}")
+
+        lines.append("")
+        return lines
+
+    @classmethod
+    def _format_vt_network_events(cls, events: list[dict[str, Any]]) -> list[str]:
+        """Format the network scan events, skipping duplicates of the same URL and status."""
+        vt_network_events: list[str] = []
+        seen_events: set[tuple[str, ...]] = set()
+
+        for event in events:
+            details = event.get('details', {})
+
+            # Skip duplicates based on URL and status
+            key = (details.get('scanned_url', ''), details.get('status', 'unknown'))
+            if key in seen_events:
+                continue
+            seen_events.add(key)
+
+            # Format the network analysis result
+            if 'Network scan:' in event.get('event', ''):
+                vt_network_events.extend(cls._format_vt_network_event(event, details))
+        return vt_network_events
+
+    @classmethod
+    def _format_virustotal_network_section(cls, tool_events: dict[str, list[dict[str, Any]]]) -> list[str]:
         """Format VirusTotal Network Analysis section."""
         sections = [
             "",
@@ -1425,54 +1642,9 @@ class ReportGenerator:
             "```"
         ]
 
-        if "VIRUSTOTAL" in tool_events and tool_events["VIRUSTOTAL"]:
-            vt_network_events = []
-            seen_events = set()
-
-            for event in tool_events["VIRUSTOTAL"]:
-                timestamp = event.get('timestamp', 'Unknown')
-                event_text = event.get('event', '')
-                details = event.get('details', {})
-
-                # Skip duplicates based on URL and status
-                scanned_url = details.get('scanned_url', '')
-                status = details.get('status', 'unknown')
-                key = (scanned_url, status)
-
-                if key in seen_events:
-                    continue
-                seen_events.add(key)
-
-                # Format the network analysis result
-                if 'Network scan:' in event_text:
-                    vt_network_events.append(f"- [{timestamp}] {event_text}")
-
-                    # Add additional details if available
-                    if details:
-                        scan_results = details.get('scan_results', {})
-                        malicious = scan_results.get('malicious', 0)
-                        suspicious = scan_results.get('suspicious', 0)
-
-                        if status == 'malicious' and malicious > 0:
-                            vt_network_events.append(f"  - ⚠️  Action required: Investigate connection flagged by {malicious} vendor(s)")
-                        elif status == 'suspicious' and suspicious > 0:
-                            vt_network_events.append(f"  - ⚠️  Action required: Review connection flagged by {suspicious} vendor(s)")
-                        elif status == 'clean':
-                            vt_network_events.append("  - ✅ Connection appears clean (not flagged by any vendors)")
-
-                        # Add permalink if available
-                        permalink = details.get('permalink')
-                        if permalink:
-                            vt_network_events.append(f"  - Report: {permalink}")
-
-                    vt_network_events.append("")
-
-            if vt_network_events:
-                sections.extend(vt_network_events)
-            else:
-                sections.append("No network connections scanned")
-        else:
-            sections.append("No network connections scanned")
+        vt_events = tool_events.get("VIRUSTOTAL")
+        vt_network_events = cls._format_vt_network_events(vt_events) if vt_events else []
+        sections.extend(vt_network_events or ["No network connections scanned"])
 
         sections.extend([
             "```",
@@ -1481,7 +1653,52 @@ class ReportGenerator:
 
         return sections
 
-    def _format_knockknock_section(self):
+    @staticmethod
+    def _format_knockknock_item(item: dict[str, Any]) -> list[str]:
+        """Format all available details of a new persistence item."""
+        lines = []
+        for key, value in item.items():
+            # Skip VirusTotal and signing info
+            if key in ['virusTotal', 'signing info']:
+                continue
+            if isinstance(value, (str, int, float, bool)):
+                # Display simple key-value pairs
+                lines.append(f"  {key}: {value}")
+            elif isinstance(value, list):
+                # Display list items
+                lines.append(f"  {key}: {', '.join(str(v) for v in value)}")
+        return lines
+
+    @classmethod
+    def _format_knockknock_changes(cls, kk_results: dict[str, Any]) -> list[str]:
+        """Format the scan summary and the changes detected by KnockKnock."""
+        summary = kk_results.get("summary", {})
+        comparison = kk_results.get("comparison", {})
+        new_count = comparison.get('new_count', 0)
+
+        lines = [
+            "Scan Summary:",
+            f"  Baseline items: {summary.get('baseline_total', 0)}",
+            f"  Post-install items: {summary.get('post_install_total', 0)}",
+            "",
+            "Changes Detected:",
+            f"  • New persistence items: {new_count}",
+            f"  • Modified items: {comparison.get('modified_count', 0)}",
+            f"  • Removed items: {comparison.get('removed_count', 0)}",
+            "",
+        ]
+
+        # Display new items
+        if new_count > 0:
+            lines.append("New Persistence Items:")
+            lines.append("-" * 60)
+
+            for new_item in comparison.get('new_items', []):
+                lines.append(f"\n• Category: {new_item.get('category', 'Unknown')}")
+                lines.extend(cls._format_knockknock_item(new_item.get('item', {})))
+        return lines
+
+    def _format_knockknock_section(self) -> list[str]:
         """Format KnockKnock Persistence Analysis section.
 
         KnockKnock v4.0.0+ Features:
@@ -1508,56 +1725,10 @@ class ReportGenerator:
 
             # Check for error
             if "error" in kk_results:
-                sections.extend([
-                    f"❌ KnockKnock analysis failed: {kk_results['error']}",
-                    "```",
-                    ""
-                ])
+                sections.append(f"❌ KnockKnock analysis failed: {kk_results['error']}")
             else:
-                summary = kk_results.get("summary", {})
-                comparison = kk_results.get("comparison", {})
-
-                # Display summary
-                sections.append("Scan Summary:")
-                sections.append(f"  Baseline items: {summary.get('baseline_total', 0)}")
-                sections.append(f"  Post-install items: {summary.get('post_install_total', 0)}")
-                sections.append("")
-
-                sections.append("Changes Detected:")
-                new_count = comparison.get('new_count', 0)
-                modified_count = comparison.get('modified_count', 0)
-                removed_count = comparison.get('removed_count', 0)
-
-                sections.append(f"  • New persistence items: {new_count}")
-                sections.append(f"  • Modified items: {modified_count}")
-                sections.append(f"  • Removed items: {removed_count}")
-                sections.append("")
-
-                # Display new items with VirusTotal results
-                if new_count > 0:
-                    sections.append("New Persistence Items:")
-                    sections.append("-" * 60)
-
-                    for new_item in comparison.get('new_items', []):
-                        category = new_item.get('category', 'Unknown')
-                        item = new_item.get('item', {})
-
-                        sections.append(f"\n• Category: {category}")
-
-                        # Display all available item details
-                        for key, value in item.items():
-                            # Skip VirusTotal and signing info (not available when VT is disabled)
-                            if key in ['virusTotal', 'signing info']:
-                                continue
-                            elif isinstance(value, (str, int, float, bool)):
-                                # Display simple key-value pairs
-                                sections.append(f"  {key}: {value}")
-                            elif isinstance(value, list):
-                                # Display list items
-                                sections.append(f"  {key}: {', '.join(str(v) for v in value)}")
-
-                sections.append("```")
-                sections.append("")
+                sections.extend(self._format_knockknock_changes(kk_results))
+            sections.extend(["```", ""])
         elif self.report_data.get('knockknock_available') is False:
             sections.extend([
                 "### KnockKnock Persistence Analysis",
@@ -1570,7 +1741,296 @@ class ReportGenerator:
 
         return sections
 
-    def _format_system_info_header(self):
+    @staticmethod
+    def _format_taskexplorer_launch_note(app_launch: Optional[dict[str, Any]]) -> str:
+        """Describe whether the title's app had to be launched for the TaskExplorer snapshot.
+
+        Args:
+            app_launch: TaskExplorerScanner.ensure_title_running() result, or None for older results
+
+        Returns:
+            str: A note for the report, or '' when the app was already running
+        """
+        if not app_launch:
+            return ""
+        app_name = os.path.basename(app_launch.get('app') or '')
+        notes = {
+            'launched': f"{app_name} wasn't running, so it was launched for the snapshot.",
+            'launch_failed': f"⚠️ {app_name} wasn't running and could not be started, so its processes may be missing.",
+            'no_app': "The title has no app bundle to launch, so only processes already running were captured.",
+        }
+        return notes.get(app_launch.get('status'), "")
+
+    @staticmethod
+    def _format_media_finding(finding: dict[str, Any], default_where: str = "payload") -> list[str]:
+        """Format one automated finding as report lines (default_where labels findings without a script)."""
+        icon = {"critical": "🚨", "high": "🔴", "medium": "🟠", "low": "🟡"}.get(finding.get("severity"), "ℹ️")
+        where = finding.get("script") or default_where
+        lines = [f"{icon} [{finding.get('severity', '?').upper()}] {where}: {finding.get('message')}"]
+        for hit in finding.get("lines", []):
+            lines.append(f"     line {hit.get('line')}: {hit.get('text')}")
+        if finding.get("count"):
+            lines.append(f"     {finding['count']} item(s), e.g.:")
+            lines.extend(f"       {path}" for path in finding.get("examples", []))
+        return lines
+
+    @staticmethod
+    def _format_media_installer_lines(media: dict[str, Any]) -> list[str]:
+        """Format one installer's signature, components and app bundles."""
+        lines = [f"Installer: {media.get('name')} ({media.get('type')})"]
+        if media.get("signature"):
+            lines.append(f"  Signature: {media['signature']}")
+        for component in media.get("components", []):
+            action = component.get("postinstall_action")
+            action_text = f", post-install action: {action}" if action and action != "none" else ""
+            lines.append(f"  Component: {component.get('name')} -> {component.get('install_location')}{action_text}")
+        for app in media.get("apps", []):
+            embedded = ", ".join(app.get("embedded_components", [])) or "no embedded launchd/extension items"
+            lines.append(f"  App bundle: {app.get('name')} ({embedded})")
+        return lines
+
+    @staticmethod
+    def _format_install_confirmed(analysis: dict[str, Any]) -> list[str]:
+        """The 'continued after review prompt' line, when the user was asked."""
+        if analysis.get("install_confirmed") is None:
+            return []
+        return [f"Install continued after review prompt: {'yes' if analysis['install_confirmed'] else 'no'}"]
+
+    @classmethod
+    def _format_media_overview(cls, analysis: dict[str, Any]) -> list[str]:
+        """Format the installer, payload and risk level summary of the install media analysis."""
+        lines = ["```"]
+        for media in analysis.get("media", []):
+            lines.extend(cls._format_media_installer_lines(media))
+        if analysis.get("payload_overview"):
+            lines.append(f"Payload: {analysis.get('payload_total', 0)} item(s)")
+            top_locations = list(analysis["payload_overview"].items())[:10]
+            lines.extend(f"  {location}: {count}" for location, count in top_locations)
+        lines.extend(f"{GAP_MARKER}{error}" for error in analysis.get("errors", []))
+        lines.append("")
+        lines.append(f"Automated checks risk level: {analysis.get('risk_level', 'Unknown')} "
+                     f"({len(analysis.get('findings', []))} finding(s))")
+        lines.extend(cls._format_install_confirmed(analysis))
+        lines.append("```")
+        return lines
+
+    @staticmethod
+    def _format_media_scripts(scripts: list[dict[str, Any]]) -> list[str]:
+        """Format the per-script list (with AI summaries) of the install media analysis."""
+        lines = ["", f"### Install Scripts ({len(scripts)})", "```"]
+        if not scripts:
+            lines.append("No install scripts found.")
+        if any(s.get("ai_summary", {}).get("status") == "ok" for s in scripts):
+            lines.extend(["⚠️  Script summaries are AI-generated (on-device) - advisory only.", ""])
+        for script in scripts:
+            kind = "script" if script.get("is_script") else "data file"
+            if script.get("is_binary"):
+                kind = "binary"
+            lines.append(f"• {script.get('source')}: {script.get('name')} ({kind}, {script.get('size', 0)} bytes)")
+            summary = script.get("ai_summary", {})
+            if summary.get("status") == "ok":
+                lines.extend(wrap_text(summary.get("text", ""), indent="    "))
+            elif summary:
+                lines.append(f"    AI summary not available: {summary.get('reason', summary.get('status'))}")
+            lines.append("")
+        lines.append("```")
+        return lines
+
+    def _format_install_media_section(self) -> list[str]:
+        """Format Install Media Analysis section (pre-install script and payload review, plus AI notes)."""
+        analysis = self.report_data.get("install_media_analysis")
+        if not analysis:
+            return []
+
+        sections = ["", "## Install Media Analysis"]
+        if "error" in analysis:
+            sections.extend(text_block(f"❌ Install media analysis failed: {analysis['error']}",
+                                       *self._format_install_confirmed(analysis)))
+            return sections
+
+        sections.extend(self._format_media_overview(analysis))
+
+        ai = analysis.get("ai_assessment", {})
+        sections.extend(["", "### AI Assessment (on-device)"])
+        if ai.get("status") == "ok":
+            sections.extend(ai_block("AI-generated - advisory only; the automated findings below are the basis "
+                                     "for the risk level.", ai.get("text", "")))
+        else:
+            sections.extend(text_block(f"Not available: {ai.get('reason', ai.get('status', 'unknown'))}"))
+
+        findings = analysis.get("findings", [])
+        sections.extend(["", "### Automated Findings", "```"])
+        if findings:
+            for finding in findings:
+                sections.extend(self._format_media_finding(finding))
+        else:
+            sections.append("No issues found by the automated checks.")
+        sections.append("```")
+
+        sections.extend(self._format_media_scripts(analysis.get("scripts", [])))
+        return sections
+
+    @staticmethod
+    def _format_capability_access(access: dict[str, Any]) -> list[str]:
+        """Format the requested access list: each item marked expected or unexpected, with its evidence."""
+        lines = ["Requested access (✅ expected for this kind of app, ⚠️  unexpected, ℹ️  unexpected but low "
+                 "sensitivity - not a finding):"]
+        if not access:
+            lines.append("  none found")
+        for item in access.values():
+            if item.get("expected"):
+                mark = "✅"
+            else:
+                mark = "⚠️ " if item.get("sensitivity") in ("high", "medium") else "ℹ️ "
+            code_only = f" - {CODE_ONLY_NOTE}" if item.get("code_only") else ""
+            lines.append(f"  {mark} {item.get('label')} [{item.get('sensitivity')}]{code_only}")
+            lines.extend(f"       - {why}" for why in item.get("evidence", [])[:3])
+        return lines
+
+    @staticmethod
+    def _format_capability_ai(app: dict[str, Any]) -> list[str]:
+        """Format the AI components and local control channels found in an app."""
+        lines = ["AI components:"]
+        if not app.get("ai_indicators"):
+            lines.append("  none found")
+        for item in app.get("ai_indicators", []):
+            examples = ", ".join(item.get("examples", []))
+            lines.append(f"  - [{item.get('severity')}] {item.get('what')} - found in {item.get('count')} "
+                         f"file(s), e.g. {examples}")
+        return lines
+
+    @classmethod
+    def _format_capability_app(cls, app: dict[str, Any]) -> list[str]:
+        """Format one app's permissions-vs-purpose and AI analysis as one block."""
+        lines = ["", f"### {app.get('app')}", "```",
+                 f"App type: {app.get('app_type_label')} ({app.get('app_type_reason')})", "", "Findings:"]
+        if not app.get("findings"):
+            lines.append("  none")
+        for finding in app.get("findings", []):
+            lines.extend(cls._format_media_finding(finding, default_where=str(app.get("app"))))
+            # unexpected-permission evidence is listed once, under Requested access
+            if not str(finding.get("rule", "")).startswith("unexpected-"):
+                lines.extend(f"       - {why}" for why in finding.get("evidence", [])[:5])
+        lines.append("")
+        lines.extend(cls._format_capability_ai(app))
+        if app.get("scan_truncated"):
+            lines.append(f"{GAP_MARKER}large app - only part of its contents was scanned")
+        lines.extend(f"{GAP_MARKER}{error}" for error in app.get("scan_errors", []))
+        lines.append("")
+        lines.extend(cls._format_capability_access(app.get("access", {})))
+        if app.get("control_channels"):
+            # ordinary for most apps; only an AI agent's channels are a finding (ai-control-channel)
+            lines.extend(["", "Ways other local apps can talk to it (URL schemes, listening ports - not AI-related "
+                          "unless AI components are listed above): " + "; ".join(app["control_channels"][:5])])
+        lines.append("```")
+        return lines
+
+    @staticmethod
+    def _format_vendor_docs(vendor_docs: Optional[dict[str, Any]]) -> list[str]:
+        """The vendor documentation line (if a URL was given): shown so the reader knows what the AI relied on."""
+        if not vendor_docs:
+            return []
+        if vendor_docs.get("status") == "ok":
+            return [f"Vendor documentation: {vendor_docs.get('url')} - unverified vendor claims, used by the AI "
+                    "assessment, and for the app type only when nothing in the app identifies it (shown as "
+                    "unconfirmed)"]
+        return [f"Vendor documentation: {vendor_docs.get('url')} could not be used ({vendor_docs.get('reason')})"]
+
+    def _format_capability_section(self) -> list[str]:
+        """Format Permissions & AI Capabilities section (requested access vs app type, AI agents)."""
+        analysis = self.report_data.get("capability_analysis")
+        if not analysis:
+            return []
+        sections = ["", "## Permissions & AI Capabilities"]
+        # shown whatever the analysis result: the AI assessment reads the page either way
+        docs_lines = self._format_vendor_docs(self.report_data.get("vendor_docs"))
+        if docs_lines:
+            sections.extend(text_block(*docs_lines))
+        if "error" in analysis:
+            sections.extend(text_block(f"Not analysed: {analysis['error']}"))
+        else:
+            sections.extend(text_block(f"Risk level from these checks: {analysis.get('risk_level', 'Unknown')}",
+                                       f"Apps inspected: {len(analysis.get('apps', []))}",
+                                       f"Access marked '{CODE_ONLY_NOTE}' was found by scanning the app's code, "
+                                       "not declared by the app: a bundled library may only use it for some "
+                                       "features, or never. Configuration profiles are only generated for "
+                                       "declared access."))
+            for app in analysis.get("apps", []):
+                sections.extend(self._format_capability_app(app))
+        return sections
+
+    @staticmethod
+    def _format_taskexplorer_ai(ai_summary: dict[str, Any]) -> list[str]:
+        """Format the on-device AI activity summary (or why there isn't one), for inside the section's block."""
+        if ai_summary.get('status') == 'ok' and ai_summary.get('summary'):
+            return ["Activity summary (⚠️  AI-generated on-device from the processes below - verify before acting "
+                    "on it):", *wrap_text(ai_summary['summary'], indent="  "), ""]
+        return [f"Activity summary: not available ({ai_summary.get('reason', ai_summary.get('status', 'unknown'))})",
+                ""]
+
+    @staticmethod
+    def _format_taskexplorer_task(task: dict[str, Any]) -> list[str]:
+        """Format one of the title's processes."""
+        matched = " - matched by Team ID" if task.get('matched_by') == 'team_id' else ""
+        lines = [
+            f"• {task.get('name')} (pid {task.get('pid')}){matched}",
+            f"  Path: {task.get('path')}",
+            f"  Signing: {task.get('signing')}",
+        ]
+        if task.get('flags'):
+            lines.append(f"  Flags: {', '.join(task['flags'])}")
+        lines.append(f"  Dylibs: {task.get('dylib_count', 0)} outside the shared cache"
+                     f" ({len(task.get('external_dylibs', []))} not from the bundle or OS)")
+        lines.extend(f"    - {path}" for path in task.get('external_dylibs', []))
+        lines.append(f"  Open files: {len(task.get('files', []))}")
+        if task.get('listening'):
+            lines.append(f"  Listening: {', '.join(task['listening'])}")
+        if task.get('connections'):
+            lines.append("  Connections:")
+            lines.extend(f"    - {conn}" for conn in task['connections'])
+        lines.append("")
+        return lines
+
+    @classmethod
+    def _format_taskexplorer_results(cls, te_results: dict[str, Any]) -> list[str]:
+        """Format a successful TaskExplorer snapshot as one block: summary line, AI summary and processes."""
+        tasks = te_results.get('tasks', [])
+        team_ids = ", ".join(te_results.get('team_ids', [])) or "none"
+        lines = ["```",
+                 f"Snapshot taken {te_results.get('timestamp', 'unknown')}: {len(tasks)} of "
+                 f"{te_results.get('total_tasks', 0)} third-party tasks belong to the title (Team ID(s): {team_ids})"]
+        launch_note = cls._format_taskexplorer_launch_note(te_results.get('app_launch'))
+        if launch_note:
+            lines.append(launch_note)
+        lines.append("")
+        lines.extend(cls._format_taskexplorer_ai(te_results.get('ai_summary', {})))
+        if tasks:
+            lines.append("Processes:")
+            for task in tasks:
+                lines.extend(cls._format_taskexplorer_task(task))
+        else:
+            lines.append("No processes from the title were running when the snapshot was taken.")
+        lines.extend(["```", ""])
+        return lines
+
+    def _format_taskexplorer_section(self) -> list[str]:
+        """Format TaskExplorer Process Activity section (per-title tasks plus the on-device AI summary)."""
+        te_results = self.report_data.get('taskexplorer_results')
+        version = (te_results or {}).get('version')
+        heading = f"### TaskExplorer Process Activity{f' (v{version})' if version else ''}"
+        if self.report_data.get('taskexplorer_available') is False:
+            reason = self.report_data.get('taskexplorer_unavailable_reason', 'TaskExplorer not installed')
+            sections = ["### TaskExplorer Process Activity",
+                        *text_block(f"{reason} - process activity analysis skipped."), ""]
+        elif not te_results:
+            sections = []
+        elif "error" in te_results:
+            sections = [heading, *text_block(f"❌ TaskExplorer analysis failed: {te_results['error']}"), ""]
+        else:
+            sections = [heading] + self._format_taskexplorer_results(te_results)
+        return sections
+
+    def _format_system_info_header(self) -> list[str]:
         """Format system information header section.
 
         Returns:
@@ -1590,10 +2050,11 @@ class ReportGenerator:
             f"- Model Identifier: {system_info.get('model_identifier', 'Unknown')}",
             f"- System type: {system_info.get('system_type', 'Unknown')}",
             f"- Serial number: {system_info.get('serial_number', 'Unknown')}",
+            f"- AI model: {LocalModel.format_model_info(system_info.get('ai_model'))}",
             ""
         ]
 
-    def _format_security_tools_info(self):
+    def _format_security_tools_info(self) -> list[str]:
         """Format security tools and XProtect information.
 
         Returns:
@@ -1619,7 +2080,7 @@ class ReportGenerator:
 
         return lines
 
-    def _format_vm_warning(self):
+    def _format_vm_warning(self) -> list[str]:
         """Format virtual machine warning if applicable.
 
         Returns:
@@ -1637,7 +2098,43 @@ class ReportGenerator:
             ]
         return []
 
-    def _format_rosetta_section(self):
+    @staticmethod
+    def _format_rosetta_required(info: dict[str, Any]) -> list[str]:
+        """Format an app that needs Rosetta on Apple Silicon."""
+        lines = [f"    - Requires Rosetta: {info.get('rosetta_reason', 'Unknown reason')}"]
+        if info.get('rosetta_override'):
+            lines.append(f"    - Override type: {info.get('rosetta_override')}")
+        if not info.get('has_native_version', True):
+            lines.append("    - No native Apple Silicon version available")
+        return lines
+
+    @staticmethod
+    def _format_rosetta_native(info: dict[str, Any]) -> list[str]:
+        """Format an app that runs natively on Apple Silicon."""
+        lines = ["    - Runs natively on Apple Silicon"]
+        reason = info.get('rosetta_reason')
+        if reason:
+            lines.append(f"      {reason}")
+        return lines
+
+    @classmethod
+    def _format_rosetta_app(cls, info: dict[str, Any]) -> list[str]:
+        """Format the Rosetta compatibility of one app."""
+        if info.get('detection_method') in ['intel_system_skipped', 'intel_system_no_arch_info']:
+            # Intel system - show architecture information if available
+            if info.get('detection_supported'):
+                lines = [f"    - {info.get('rosetta_reason', '')}"]
+            else:
+                lines = ["    - Intel system - no architecture information available"]
+        elif not info.get('detection_supported'):
+            lines = ["    - Rosetta detection not supported on this macOS version"]
+        elif info.get('requires_rosetta'):
+            lines = cls._format_rosetta_required(info)
+        else:
+            lines = cls._format_rosetta_native(info)
+        return lines
+
+    def _format_rosetta_section(self) -> list[str]:
         """Format Rosetta compatibility information.
 
         Returns:
@@ -1647,38 +2144,13 @@ class ReportGenerator:
             return []
 
         lines = ["", "Rosetta Compatibility:"]
-        rosetta_info = self.report_data['rosetta_info']
-
-        for app_path, info in rosetta_info.items():
-            app_name = app_path.split('/')[-1]
-            lines.append(f"  {app_name}:")
-
-            detection_method = info.get('detection_method')
-            if detection_method in ['intel_system_skipped', 'intel_system_no_arch_info']:
-                # Intel system - show architecture information if available
-                if info.get('detection_supported'):
-                    reason = info.get('rosetta_reason', '')
-                    lines.append(f"    - {reason}")
-                else:
-                    lines.append("    - Intel system - no architecture information available")
-            elif info.get('detection_supported'):
-                if info.get('requires_rosetta'):
-                    lines.append(f"    - Requires Rosetta: {info.get('rosetta_reason', 'Unknown reason')}")
-                    if info.get('rosetta_override'):
-                        lines.append(f"    - Override type: {info.get('rosetta_override')}")
-                    if not info.get('has_native_version', True):
-                        lines.append("    - No native Apple Silicon version available")
-                else:
-                    lines.append("    - Runs natively on Apple Silicon")
-                    reason = info.get('rosetta_reason')
-                    if reason:
-                        lines.append(f"      {reason}")
-            else:
-                lines.append("    - Rosetta detection not supported on this macOS version")
+        for app_path, info in self.report_data['rosetta_info'].items():
+            lines.append(f"  {app_path.split('/')[-1]}:")
+            lines.extend(self._format_rosetta_app(info))
 
         return lines
 
-    def _format_test_results_details(self):
+    def _format_test_results_details(self) -> list[str]:
         """Format test results section including loop tests.
 
         Returns:
@@ -1720,7 +2192,7 @@ class ReportGenerator:
 
         return lines
 
-    def _group_security_events(self):
+    def _group_security_events(self) -> dict[str, list[dict[str, Any]]]:
         """Group security events by tool name.
 
         Returns:
@@ -1734,7 +2206,33 @@ class ReportGenerator:
             tool_events[tool].append(event)
         return tool_events
 
-    def generate_report(self, app_name):
+    def _format_system_extensions_section(self) -> list[str]:
+        """Format the System Extensions list of the System Changes section."""
+        system_changes = self.report_data.get("system_changes")
+        sysext = system_changes.get("system_extensions") if isinstance(system_changes, dict) else None
+        sections = ["### System Extensions", "```"]
+        if isinstance(sysext, list) and sysext:
+            sections.extend(sysext)
+        else:
+            sections.append(self.NO_SYSTEM_EXTENSIONS)
+        sections.append("```")
+        return sections
+
+    def _format_rosetta_report_section(self) -> list[str]:
+        """Format Rosetta Compatibility as a separate report section (empty if not available)."""
+        rosetta_lines = self._format_rosetta_section()
+        if not rosetta_lines:
+            return []
+        return [
+            "## Rosetta Compatibility",
+            "```",
+            # Skip the empty line and "Rosetta Compatibility:" line
+            *rosetta_lines[2:],
+            "```",
+            ""
+        ]
+
+    def generate_report(self, app_name: str) -> str:
         """Generate markdown report with enhanced formatting and data processing"""
         sections = []
 
@@ -1762,15 +2260,7 @@ class ReportGenerator:
         ])
 
         # Rosetta Compatibility (as separate section)
-        rosetta_lines = self._format_rosetta_section()
-        if rosetta_lines:
-            sections.append("## Rosetta Compatibility")
-            sections.append("```")
-            sections.extend(rosetta_lines[2:])  # Skip the empty line and "Rosetta Compatibility:" line
-            sections.extend([
-                "```",
-                ""
-            ])
+        sections.extend(self._format_rosetta_report_section())
 
         sections.extend([
             "## Catalog Validation",
@@ -1815,6 +2305,12 @@ class ReportGenerator:
             sections.extend(package_lines)
             sections.append("```")
 
+        # Install Media Analysis (scripts and payload, inspected before install)
+        sections.extend(self._format_install_media_section())
+
+        # Permissions vs app type, and AI agents
+        sections.extend(self._format_capability_section())
+
         # Security Events Section
         sections.extend(["", "## Security Events"])
         sections.extend(self._format_virustotal_section())
@@ -1824,30 +2320,16 @@ class ReportGenerator:
         tool_events = self._group_security_events()
         sections.extend(self._format_virustotal_network_section(tool_events))
         sections.extend(self._format_knockknock_section())
+        sections.extend(self._format_taskexplorer_section())
         sections.extend(self._format_security_tool_sections(tool_events))
 
         # System Changes
         sections.extend([
             "",
             "## System Changes",
-            "",
-            "### System Extensions",
-            "```"
+            ""
         ])
-
-        if "system_changes" in self.report_data:
-            if isinstance(self.report_data["system_changes"], dict):
-                sysext = self.report_data["system_changes"].get("system_extensions")
-                if isinstance(sysext, list) and sysext:
-                    for ext in sysext:
-                        sections.append(ext)
-                else:
-                    sections.append(self.NO_SYSTEM_EXTENSIONS)
-            else:
-                sections.append(self.NO_SYSTEM_EXTENSIONS)
-        else:
-            sections.append(self.NO_SYSTEM_EXTENSIONS)
-        sections.append("```")
+        sections.extend(self._format_system_extensions_section())
 
         # Add Managed Login Items section
         sections.extend(self._format_login_items_section())
@@ -1857,6 +2339,7 @@ class ReportGenerator:
 
         # Add Uninstall Results section
         sections.extend(self._format_uninstall_results_section())
+        sections.extend(self._format_uninstall_verification_section())
 
         # Add Code Signing Results section
         sections.extend(self._format_code_signing_section())

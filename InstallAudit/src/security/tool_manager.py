@@ -7,9 +7,67 @@ Security tool manager module for managing security tool states and verification.
 import subprocess
 import os
 import logging
+from typing import Any, Optional, Union
 
 # Set up logging
 logger = logging.getLogger(__name__)
+
+# How to detect each known tool: install paths, plus the process, launchd daemon and system extension to look for
+TOOL_DETECTION_RULES: dict[str, dict[str, Any]] = {
+    "lulu": {
+        "paths": [
+            "/Applications/LuLu.app",
+            "/Applications/LuLu.app/Contents/MacOS/LuLu"
+        ],
+        "daemon": "com.objective-see.lulu",
+        "process": ["com.objective-see.lulu.extension", "LuLu"],
+        "extension": "com.objective-see.lulu.extension"
+    },
+    "blockblock": {
+        "paths": [
+            "/Library/Objective-See/BlockBlock/BlockBlock.app/Contents/MacOS/BlockBlock",
+            "/Applications/BlockBlock Helper.app/Contents/MacOS/BlockBlock Helper"
+        ],
+        "daemon": "com.objective-see.blockblock",
+        "process": ["BlockBlock", "BlockBlock Helper"],
+        "helper": "com.objective-see.blockblock.helper"
+    },
+    "ransomwhere": {
+        "paths": [
+            "/Library/Objective-See/RansomWhere/RansomWhere",
+            "/Applications/RansomWhere Helper.app",
+            "/Applications/RansomWhere Helper.app/Contents/MacOS/RansomWhere Helper",
+            "/Library/Objective-See/RansomWhere/RansomWhere.app"
+        ],
+        "daemon": "com.objective-see.ransomwhere",
+        "process": "RansomWhere"
+    },
+    "oversight": {
+        "paths": [
+            "/Applications/OverSight.app",
+            "/Applications/OverSight.app/Contents/MacOS/OverSight"
+        ],
+        "daemon": "com.objective-see.oversight",
+        "process": ["OverSight", "com.objective-see.oversight"]
+    },
+    "reikey": {
+        "paths": ["/Applications/ReiKey.app/Contents/MacOS/ReiKey"],
+        "process": "ReiKey"
+    },
+    "dhs": {
+        "paths": ["/Applications/DHS.app/Contents/MacOS/DHS"],
+        "process": "DHS"
+    },
+    "xprotect": {
+        "paths": [
+            "/System/Library/CoreServices/XProtect.bundle",
+            "/Library/Apple/System/Library/CoreServices/XProtect.bundle",
+            "/usr/libexec/XProtect"
+        ],
+        "daemon": "com.apple.xprotect.XProtectService",
+        "process": ["XProtect", "xprotectd"]
+    }
+}
 
 
 class SecurityToolManager:
@@ -18,7 +76,7 @@ class SecurityToolManager:
     # Status constants
     STATUS_NOT_FOUND = "Not found"
 
-    def _verify_security_tools(self):
+    def _verify_security_tools(self) -> dict[str, str]:
         """Verify all security tools are available and responding"""
         tool_status = {}
 
@@ -38,70 +96,13 @@ class SecurityToolManager:
 
         return tool_status
 
-    def _verify_tool_status(self, tool_name):
+    def _verify_tool_status(self, tool_name: str) -> str:
         """Verify the status of a security tool with enhanced detection"""
         try:
             if tool_name not in self.security_tools:
                 return "Not configured"
 
             tool_config = self.security_tools[tool_name]
-
-            # Tool-specific paths and detection methods
-            tool_paths = {
-                "lulu": {
-                    "paths": [
-                        "/Applications/LuLu.app",
-                        "/Applications/LuLu.app/Contents/MacOS/LuLu"
-                    ],
-                    "daemon": "com.objective-see.lulu",
-                    "process": ["com.objective-see.lulu.extension", "LuLu"],
-                    "extension": "com.objective-see.lulu.extension"
-                },
-                "blockblock": {
-                    "paths": [
-                        "/Library/Objective-See/BlockBlock/BlockBlock.app/Contents/MacOS/BlockBlock",
-                        "/Applications/BlockBlock Helper.app/Contents/MacOS/BlockBlock Helper"
-                    ],
-                    "daemon": "com.objective-see.blockblock",
-                    "process": ["BlockBlock", "BlockBlock Helper"],
-                    "helper": "com.objective-see.blockblock.helper"
-                },
-                "ransomwhere": {
-                    "paths": [
-                        "/Library/Objective-See/RansomWhere/RansomWhere",
-                        "/Applications/RansomWhere Helper.app",
-                        "/Applications/RansomWhere Helper.app/Contents/MacOS/RansomWhere Helper",
-                        "/Library/Objective-See/RansomWhere/RansomWhere.app"
-                    ],
-                    "daemon": "com.objective-see.ransomwhere",
-                    "process": "RansomWhere"
-                },
-                "oversight": {
-                    "paths": [
-                        "/Applications/OverSight.app",
-                        "/Applications/OverSight.app/Contents/MacOS/OverSight"
-                    ],
-                    "daemon": "com.objective-see.oversight",
-                    "process": ["OverSight", "com.objective-see.oversight"]
-                },
-                "reikey": {
-                    "paths": ["/Applications/ReiKey.app/Contents/MacOS/ReiKey"],
-                    "process": "ReiKey"
-                },
-                "dhs": {
-                    "paths": ["/Applications/DHS.app/Contents/MacOS/DHS"],
-                    "process": "DHS"
-                },
-                "xprotect": {
-                    "paths": [
-                        "/System/Library/CoreServices/XProtect.bundle",
-                        "/Library/Apple/System/Library/CoreServices/XProtect.bundle",
-                        "/usr/libexec/XProtect"
-                    ],
-                    "daemon": "com.apple.xprotect.XProtectService",
-                    "process": ["XProtect", "xprotectd"]
-                }
-            }
 
             # Check if tool is actively monitoring
             if tool_name in self.monitoring_processes:
@@ -110,70 +111,77 @@ class SecurityToolManager:
                     return "Active"
 
             # Tool-specific verification
-            if tool_name in tool_paths:
-                tool_info = tool_paths[tool_name]
-
-                # Check if binary exists
-                binary_exists = any(os.path.exists(path) for path in tool_info["paths"])
-
-                if binary_exists:
-                    # Check if process is running
-                    if "process" in tool_info:
-                        processes = tool_info["process"] if isinstance(tool_info["process"], list) else [tool_info["process"]]
-                        for proc in processes:
-                            try:
-                                process_check = subprocess.run(
-                                    ["pgrep", "-f", proc],  # Added -f to match full process name
-                                    capture_output=True,
-                                    text=True
-                                )
-                                if process_check.returncode == 0:
-                                    return "Running"
-                            except subprocess.SubprocessError:
-                                pass
-
-                    # Check if daemon/extension is loaded
-                    if "daemon" in tool_info:
-                        try:
-                            daemon_check = subprocess.run(
-                                ["launchctl", "list", tool_info["daemon"]],
-                                capture_output=True,
-                                text=True
-                            )
-                            if daemon_check.returncode == 0:
-                                return "Running"
-                        except subprocess.SubprocessError:
-                            pass
-
-                    # Check system extension for LuLu
-                    if "extension" in tool_info:
-                        try:
-                            extension_check = subprocess.run(
-                                ["systemextensionsctl", "list"],
-                                capture_output=True,
-                                text=True
-                            )
-                            if tool_info["extension"] in extension_check.stdout:
-                                return "Running"
-                        except subprocess.SubprocessError:
-                            pass
-
-                    return "Available"
-                return "Not installed"
+            if tool_name in TOOL_DETECTION_RULES:
+                return self._detect_installed_tool_status(TOOL_DETECTION_RULES[tool_name])
 
             # For scan-type tools
-            if tool_config["type"] == "scan":
-                if os.path.exists(tool_config["command"][0]):
-                    return "Available"
-                return self.STATUS_NOT_FOUND
+            if tool_config["type"] == "scan" and os.path.exists(tool_config["command"][0]):
+                return "Available"
 
             return self.STATUS_NOT_FOUND
 
         except Exception as e:
-            logger.error(f"Error verifying {tool_name} status: {e}")
+            logger.exception(f"Error verifying {tool_name} status")
             return f"Error: {str(e)}"
 
-    def _manage_security_tool_states(self, action="save"):
+    @classmethod
+    def _detect_installed_tool_status(cls, tool_info: dict[str, Any]) -> str:
+        """Detect whether a known tool is installed and running.
+
+        Args:
+            tool_info: The tool's entry from TOOL_DETECTION_RULES
+
+        Returns:
+            str: "Not installed", "Running" or "Available"
+        """
+        # Check if binary exists
+        if not any(os.path.exists(path) for path in tool_info["paths"]):
+            return "Not installed"
+
+        if (cls._is_process_running(tool_info.get("process"))
+                or cls._is_daemon_loaded(tool_info.get("daemon"))
+                or cls._is_extension_loaded(tool_info.get("extension"))):
+            return "Running"
+
+        return "Available"
+
+    @staticmethod
+    def _is_process_running(process: Union[str, list[str], None]) -> bool:
+        """Check if any of the process names is running (pgrep -f matches the full process name)."""
+        if not process:
+            return False
+        for proc in process if isinstance(process, list) else [process]:
+            try:
+                if subprocess.run(["pgrep", "-f", proc], capture_output=True, text=True).returncode == 0:
+                    return True
+            except subprocess.SubprocessError:
+                pass
+        return False
+
+    @staticmethod
+    def _is_daemon_loaded(daemon: Optional[str]) -> bool:
+        """Check if the launchd daemon is loaded."""
+        if not daemon:
+            return False
+        try:
+            result = subprocess.run(["launchctl", "list", daemon], capture_output=True, text=True)
+            return result.returncode == 0
+        except subprocess.SubprocessError:
+            return False
+
+    @staticmethod
+    def _is_extension_loaded(extension: Optional[str]) -> bool:
+        """Check if the system extension (LuLu) is listed."""
+        if not extension:
+            return False
+        try:
+            result = subprocess.run(["systemextensionsctl", "list"], capture_output=True, text=True)
+            return extension in result.stdout
+        except subprocess.SubprocessError:
+            return False
+
+    @staticmethod
+    def _manage_security_tool_states(action: str = "save") -> None:
         """Manage security tool states - save or restore.
 
         Args:
@@ -188,7 +196,7 @@ class SecurityToolManager:
                     subprocess.run([ransomwhere_path, "-reset"], check=True)
                     print("✅ Reset RansomWhere successfully")
             except Exception as e:
-                logger.error(f"Error resetting RansomWhere: {e}")
+                logger.exception("Error resetting RansomWhere")
                 print(f"❌ Error resetting RansomWhere: {e}")
 
         # For save action, we don't need to do anything since we're not backing up states anymore

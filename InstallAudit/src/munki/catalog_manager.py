@@ -7,6 +7,7 @@ Catalog reading and parsing methods for InstallAudit.
 import os
 import plistlib
 import logging
+from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -14,12 +15,23 @@ logger = logging.getLogger(__name__)
 class CatalogManager:
     """Handles reading and parsing of Munki catalog files."""
 
-    def __init__(self, catalog_name="testing"):
+    def __init__(self, catalog_name: str = "testing") -> None:
         """Initialize CatalogManager with catalog path."""
         self.catalog_name = catalog_name
         self.catalog_path = f"/Library/Managed Installs/catalogs/{catalog_name}"
 
-    def get_available_catalogs(self):
+    @staticmethod
+    def _is_valid_plist(file_path: str) -> bool:
+        """Check whether a file is a valid plist catalog file."""
+        try:
+            with open(file_path, 'rb') as f:
+                plistlib.load(f)
+            return True
+        except Exception:
+            # Skip files that aren't valid plists
+            return False
+
+    def get_available_catalogs(self) -> list[str]:
         """Get list of available catalog files."""
         catalog_dir = "/Library/Managed Installs/catalogs"
         try:
@@ -31,28 +43,21 @@ class CatalogManager:
             for file in os.listdir(catalog_dir):
                 file_path = os.path.join(catalog_dir, file)
                 # Check if it's a file and not a directory
-                if os.path.isfile(file_path):
-                    # Try to verify it's a valid plist catalog file
-                    try:
-                        with open(file_path, 'rb') as f:
-                            plistlib.load(f)
-                        catalogs.append(file)
-                    except Exception:
-                        # Skip files that aren't valid plists
-                        continue
+                if os.path.isfile(file_path) and self._is_valid_plist(file_path):
+                    catalogs.append(file)
 
             return sorted(catalogs)
-        except Exception as e:
-            logger.error(f"Error listing catalogs: {e}")
+        except Exception:
+            logger.exception("Error listing catalogs")
             return []
 
-    def set_catalog(self, catalog_name):
+    def set_catalog(self, catalog_name: str) -> None:
         """Set the catalog to use."""
         self.catalog_name = catalog_name
         self.catalog_path = f"/Library/Managed Installs/catalogs/{catalog_name}"
         print(f"Catalog set to: {catalog_name}")
 
-    def select_catalog_interactive(self):
+    def select_catalog_interactive(self) -> Optional[str]:
         """Interactive catalog selection interface."""
         from ..core.config_manager import get_config
         config = get_config()
@@ -78,9 +83,12 @@ class CatalogManager:
 
         while True:
             try:
-                choice = input(f"\nEnter the number of the catalog to use (or press Enter for '{default_catalog}'): ").strip()
+                choice = input(
+                    f"\nEnter the number of the catalog to use (or press Enter for '{default_catalog}'): "
+                ).strip()
 
-                if not choice:  # Default to configured catalog
+                # Default to configured catalog
+                if not choice:
                     return default_catalog
 
                 selection = int(choice) - 1
@@ -96,7 +104,7 @@ class CatalogManager:
                 print("\n\nCancelled by user")
                 return None
 
-    def _read_catalog(self):
+    def _read_catalog(self) -> Optional[list[dict[str, Any]]]:
         """Read the configured catalog"""
         try:
             print(f"\nReading {self.catalog_name} catalog from: {self.catalog_path}")
@@ -113,16 +121,18 @@ class CatalogManager:
                 print(f"❌ Catalog file not found: {self.catalog_path}")
                 return None
         except Exception as e:
-            logger.error(f"Error reading catalog: {e}")
+            logger.exception("Error reading catalog")
             print(f"❌ Error reading catalog: {e}")
             return None
 
-    def _detect_architecture(self, item):
+    @staticmethod
+    def _detect_architecture(item: dict[str, Any]) -> str:
         """Detect architecture from catalog item metadata."""
         # Check for supported_architectures first (most reliable)
         if 'supported_architectures' in item:
             archs = item['supported_architectures']
-            if archs:  # Make sure the list isn't empty
+            # Make sure the list isn't empty
+            if archs:
                 return ','.join(archs)
             else:
                 return "unspecified"
@@ -149,7 +159,7 @@ class CatalogManager:
 
         return "unspecified"
 
-    def _parse_catalog_items(self, catalog_data):
+    def _parse_catalog_items(self, catalog_data: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Parse catalog items and group by architecture"""
         parsed_items = []
         seen_items = {}
@@ -188,7 +198,7 @@ class CatalogManager:
 
         return parsed_items
 
-    def _validate_catalog_item(self, item):
+    def _validate_catalog_item(self, item: dict[str, Any]) -> list[str]:
         """Validate catalog item details and return validation results"""
         validation_results = []
 
@@ -234,7 +244,9 @@ class CatalogManager:
 
         return validation_results
 
-    def _validate_installs_item(self, install, index, item_version):
+    @staticmethod
+    def _validate_installs_item(install: dict[str, Any], index: int,
+                                item_version: Optional[str]) -> tuple[list[str], Optional[str]]:
         """Validate a single installs array item"""
         results = [f"\nValidating installs array item {index}:"]
 
@@ -281,7 +293,9 @@ class CatalogManager:
 
         return results, install_min_os
 
-    def _validate_os_versions(self, minosversions, highest_minosversion, item_min_os):
+    @staticmethod
+    def _validate_os_versions(minosversions: list[str], highest_minosversion: Optional[str],
+                             item_min_os: Optional[str]) -> list[str]:
         """Validate OS version consistency"""
         results = ["\nOS Version Validation:"]
 
@@ -312,9 +326,11 @@ class CatalogManager:
 
         return results
 
-    def _compare_versions(self, version1, version2):
+    @staticmethod
+    def _compare_versions(version1: str, version2: str) -> int:
         """Compare two version strings"""
-        def normalize(v):
+        def normalize(v: str) -> list[int]:
+            """Split a dotted version string into a list of integers"""
             return [int(x) for x in v.split(".")]
 
         v1 = normalize(version1)
@@ -329,13 +345,13 @@ class CatalogManager:
                 return 1
         return 0
 
-    def _get_catalog_items(self, item_name):
+    def _get_catalog_items(self, item_name: str) -> list[dict[str, Any]]:
         """Get catalog items for a specific item"""
         try:
             catalog_data = self._read_catalog()
             if catalog_data:
                 return [item for item in catalog_data if item.get('name') == item_name]
             return []
-        except Exception as e:
-            logger.error(f"Error getting catalog items: {e}")
+        except Exception:
+            logger.exception("Error getting catalog items")
             return []

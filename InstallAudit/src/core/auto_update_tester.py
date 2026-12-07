@@ -4,14 +4,24 @@
 Core auto update tester module containing the main AutoUpdateTester class.
 """
 
+from __future__ import annotations
+
 import subprocess
 import os
 import sys
 from datetime import datetime
 from pathlib import Path
 import logging
-from typing import Dict, List, Optional
+from collections.abc import Iterable
+from typing import TYPE_CHECKING, Any, Optional, Protocol, Union
 from .config_manager import get_config
+from .key_validation import validate_api_keys
+from ..reporting.report_risk_assessor import ReportRiskAssessor
+from ..utils.local_model import current_console_user
+
+if TYPE_CHECKING:
+    from ..profiles.ea_generator import ExtensionAttributeGenerator
+    from ..profiles.profile_templates import ProfileTemplates
 
 # Set up logging
 logger = logging.getLogger(__name__)
@@ -23,11 +33,22 @@ ENTER_BUNDLE_IDS_PROMPT = "Enter bundle IDs (comma-separated for multiple): "
 APP_NAME_LABEL = "App Name"
 RESTORING_SECURITY_TOOLS_MSG = "\nRestoring security tool states..."
 
+# (app_path, bundle_id, team_id), in that order, of an app to generate profiles for; any of them can be None
+_AppEntry = tuple[Optional[str], Optional[str], Optional[str]]
+
+# Values accepted for the installation_method config setting
+_INSTALLATION_METHODS = ('munki_standard', 'manual', 'munki_local')
+
+# Constants for string literals used in code signing and profile extraction
+BUNDLE_ID_LABEL = "Bundle ID"
+TEAM_ID_LABEL = "Team ID"
+CERT_LEAF_OU = 'certificate leaf[subject.OU]'
+
 
 class AutoUpdateTester:
     """Main class that orchestrates software testing using Munki and security tools."""
 
-    def __init__(self, catalog_name="testing"):
+    def __init__(self, catalog_name: str = "testing") -> None:
         self.catalog_name = catalog_name
         self.catalog_path = f"/Library/Managed Installs/catalogs/{catalog_name}"
         config = get_config()
@@ -36,13 +57,15 @@ class AutoUpdateTester:
         self.manifest_path = ManifestManager.resolve_manifest_path(manifest_name)
         self.report_data = {
             "test_date": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "system_info": {},  # Will be filled later when _get_system_info is available
+            # system_info is filled later when _get_system_info is available
+            "system_info": {},
             "test_results": [],
             "security_events": [],
             "install_details": [],
             "uninstall_results": [],
-            "loop_install_test": {},  # Add new section for loop install results
-            "loop_uninstall_test": {}  # Add new section for loop uninstall results
+            # sections for the loop install and uninstall results
+            "loop_install_test": {},
+            "loop_uninstall_test": {}
         }
         self.initial_notifications = None
         self.initial_sysext = ""
@@ -57,7 +80,8 @@ class AutoUpdateTester:
 
         self.monitoring_processes = {}
 
-    def _get_console_user(self):
+    @staticmethod
+    def _get_console_user() -> str:
         """Get the current console user even when running as root"""
         try:
             # Try stat method first
@@ -80,11 +104,11 @@ class AutoUpdateTester:
 
             return current_user if current_user else "Unknown"
 
-        except Exception as e:
-            logger.error(f"Error getting console user: {e}")
+        except Exception:
+            logger.exception("Error getting console user")
             return "Unknown"
 
-    def analyze_and_generate_profiles(self, app_name: str, app_path: str = None) -> List[Dict]:
+    def analyze_and_generate_profiles(self, app_name: str, app_path: str = None) -> list[dict[str, Any]]:
         """
         Analyze an application and generate configuration profiles.
         This handles the first phase of profile generation.
@@ -132,7 +156,9 @@ class AutoUpdateTester:
 
         return profiles
 
-    def enhance_profiles_with_system_data(self, app_name: str, bundle_id: str, team_id: str) -> tuple:
+    def enhance_profiles_with_system_data(
+        self, app_name: str, bundle_id: str, team_id: str
+    ) -> tuple[list[dict[str, Any]], list[str]]:
         """
         Enhance profiles with system-level detection using existing captured system data.
         This leverages data already captured by the system checks and comparisons.
@@ -167,8 +193,8 @@ class AutoUpdateTester:
                     logger.info(f"Successfully captured current BTM data (length: {len(btm_data)})")
                 else:
                     logger.warning("Failed to capture current BTM data")
-            except Exception as e:
-                logger.error(f"Error capturing current BTM data: {e}")
+            except Exception:
+                logger.exception("Error capturing current BTM data")
 
         # Get current launch items (this would be captured during system comparison)
         current_launch_items = getattr(self, 'current_launch_items', set())
@@ -184,7 +210,8 @@ class AutoUpdateTester:
             # Save ALL generated profiles (not just the new ones) so that
             # merge_managed_login_items_profiles() can merge the initial scan profile
             # with the system-detected enhanced profile into a single file
-            saved_files = self.save_profiles()  # Uses self.generated_profiles
+            # save_profiles() with no arguments saves self.generated_profiles
+            saved_files = self.save_profiles()
             if saved_files:
                 logger.info(f"Saved enhanced profiles: {saved_files}")
             return updated_profiles, saved_files or []
@@ -193,7 +220,8 @@ class AutoUpdateTester:
 
         return updated_profiles, []
 
-    def _find_application_path(self, app_name: str) -> Optional[str]:
+    @staticmethod
+    def _find_application_path(app_name: str) -> str | None:
         """
         Find the path to an installed application.
 
@@ -224,7 +252,9 @@ class AutoUpdateTester:
         logger.warning(f"Application {app_name} not found in standard locations")
         return None
 
-    def prompt_manual_profile_generation(self, save_location, clean_munki_name):
+    def prompt_manual_profile_generation(
+        self, save_location: str, clean_munki_name: str
+    ) -> list[dict[str, Any]]:
         """
         Prompt user to manually generate additional configuration profiles.
 
@@ -264,7 +294,8 @@ class AutoUpdateTester:
             '4': {'name': 'Kernel Extensions', 'type': 'kernel_extensions'},
             '5': {'name': 'Screen Recording', 'type': 'screen_recording'},
             '6': {'name': 'Content Filter', 'type': 'content_filter'},
-            '7': {'name': 'Managed Login Items', 'type': 'managed_login_items'}
+            '7': {'name': 'Managed Login Items', 'type': 'managed_login_items'},
+            '8': {'name': 'File Provider Auto-Enablement', 'type': 'file_provider_auto_enablement'},
         }
 
         while True:
@@ -275,7 +306,7 @@ class AutoUpdateTester:
                 print(f"{key}. {value['name']}")
             print("q. Quit manual profile generation")
 
-            choice = input("\nSelect profile type to generate (1-7 or q): ").strip().lower()
+            choice = input("\nSelect profile type to generate (1-8 or q): ").strip().lower()
 
             if choice == 'q':
                 break
@@ -298,72 +329,74 @@ class AutoUpdateTester:
                         print(f"⏭️  Skipped {profile_name} profile generation")
                 except Exception as e:
                     print(f"❌ Error generating {profile_name} profile: {e}")
-                    logger.error(f"Error generating manual {profile_type} profile: {e}")
+                    logger.exception(f"Error generating manual {profile_type} profile")
             else:
-                print(f"{INVALID_SELECTION_MSG}. Please choose 1-7 or q.")
+                print(f"{INVALID_SELECTION_MSG}. Please choose 1-8 or q.")
 
         return generated_profiles
 
-    def _get_existing_app_info(self):
+    @staticmethod
+    def _record_app_info(
+        existing_info: dict[str, set[str]], bundle_id: Optional[str], team_id: Optional[str], path: Optional[str]
+    ) -> None:
+        """Add whichever of an app's bundle ID, team ID and path are known to existing_info."""
+        if bundle_id:
+            existing_info['bundle_ids'].add(bundle_id)
+        if team_id:
+            existing_info['team_ids'].add(team_id)
+        if path:
+            existing_info['paths'].add(path)
+            existing_info['app_names'].add(os.path.basename(path).replace('.app', ''))
+
+    def _get_existing_app_info(self) -> dict[str, set[str]]:
         """Get existing app information from previous analyses."""
-        existing_info = {
+        existing_info: dict[str, set[str]] = {
             'bundle_ids': set(),
             'team_ids': set(),
             'app_names': set(),
             'paths': set()
         }
+        report_data = getattr(self, 'report_data', {})
 
         # Collect from application analyses
-        if hasattr(self, 'report_data') and 'application_analyses' in self.report_data:
-            for analysis in self.report_data['application_analyses']:
-                code_signing = analysis.get('code_signing', {})
-                if code_signing.get('bundle_id'):
-                    existing_info['bundle_ids'].add(code_signing['bundle_id'])
-                if code_signing.get('team_id'):
-                    existing_info['team_ids'].add(code_signing['team_id'])
-                if analysis.get('app_path'):
-                    existing_info['paths'].add(analysis['app_path'])
-                    app_name = os.path.basename(analysis['app_path']).replace('.app', '')
-                    existing_info['app_names'].add(app_name)
+        for analysis in report_data.get('application_analyses', []):
+            code_signing = analysis.get('code_signing', {})
+            self._record_app_info(existing_info, code_signing.get('bundle_id'), code_signing.get('team_id'),
+                                  analysis.get('app_path'))
 
         # Collect from code signing results
-        if hasattr(self, 'report_data') and 'code_signing_results' in self.report_data:
-            for result in self.report_data['code_signing_results']:
-                if result.get('bundle_id'):
-                    existing_info['bundle_ids'].add(result['bundle_id'])
-                if result.get('team_id'):
-                    existing_info['team_ids'].add(result['team_id'])
-                if result.get('path'):
-                    existing_info['paths'].add(result['path'])
-                    app_name = os.path.basename(result['path']).replace('.app', '')
-                    existing_info['app_names'].add(app_name)
+        for result in report_data.get('code_signing_results', []):
+            self._record_app_info(existing_info, result.get('bundle_id'), result.get('team_id'), result.get('path'))
 
         return existing_info
 
-    def _generate_manual_profile(self, profile_type, existing_info):
+    def _generate_manual_profile(self, profile_type: str, existing_info: dict[str, Any]) -> list[dict[str, Any]]:
         """Generate a specific type of manual profile."""
         from ..profiles.profile_templates import ProfileTemplates
 
         templates = ProfileTemplates()
 
-        if profile_type == 'pppc':
-            return self._generate_manual_pppc_profile(templates, existing_info)
-        elif profile_type == 'notifications':
-            return self._generate_manual_notifications_profile(templates, existing_info)
-        elif profile_type == 'system_extensions':
-            return self._generate_manual_system_extensions_profile(templates, existing_info)
-        elif profile_type == 'kernel_extensions':
-            return self._generate_manual_kernel_extensions_profile(templates, existing_info)
-        elif profile_type == 'screen_recording':
-            return self._generate_manual_screen_recording_profile(templates, existing_info)
-        elif profile_type == 'content_filter':
-            return self._generate_manual_content_filter_profile(templates, existing_info)
-        elif profile_type == 'managed_login_items':
-            return self._generate_manual_managed_login_items_profile(templates, existing_info)
+        dispatch = {
+            'pppc':
+                lambda: self._generate_manual_pppc_profile(existing_info),
+            'notifications':
+                lambda: self._generate_manual_notifications_profile(templates, existing_info),
+            'system_extensions':
+                lambda: self._generate_manual_system_extensions_profile(templates, existing_info),
+            'kernel_extensions':
+                lambda: self._generate_manual_kernel_extensions_profile(templates, existing_info),
+            'screen_recording':
+                lambda: self._generate_manual_screen_recording_profile(templates, existing_info),
+            'content_filter':
+                lambda: self._generate_manual_content_filter_profile(templates, existing_info),
+            'managed_login_items':
+                lambda: self._generate_manual_managed_login_items_profile(templates, existing_info),
+            'file_provider_auto_enablement':
+                lambda: self._generate_manual_file_provider_auto_enablement_profile(existing_info),
+        }
+        return dispatch.get(profile_type, lambda: [])()
 
-        return []
-
-    def _generate_manual_pppc_profile(self, templates, existing_info):
+    def _generate_manual_pppc_profile(self, existing_info: dict[str, Any]) -> list[dict[str, Any]]:
         """Generate manual PPPC profile with support for multiple bundle IDs."""
         print("PPPC (Privacy Preferences Policy Control) Profile Generation")
         print("This allows applications to access protected resources without user prompts.")
@@ -376,40 +409,60 @@ class AutoUpdateTester:
         if existing_info['team_ids']:
             print(f"Existing Team IDs found: {', '.join(existing_info['team_ids'])}")
 
-        # Get bundle IDs
         bundle_ids = self._get_bundle_ids_for_manual_pppc(existing_info)
         if not bundle_ids:
             return []
+        return self._generate_pppc_profiles_from_bundle_ids(bundle_ids, existing_info)
 
-        # Get team ID
-        team_id = self._prompt_with_existing("Team ID (optional, applies to all bundle IDs)", existing_info['team_ids'], "")
+    def _generate_pppc_profiles_from_bundle_ids(
+        self, bundle_ids: list[str], existing_info: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        """Build and save per-service PPPC profiles for the given bundle IDs."""
+        team_id = self._prompt_with_existing(
+            "Team ID (optional, applies to all bundle IDs)", existing_info['team_ids'], ""
+        )
 
-        # Get service selection
         pppc_services, service_nums = self._get_pppc_service_selection(bundle_ids)
         if not service_nums:
             return []
 
-        # Build PPPC requirements
         pppc_requirements = self._build_pppc_requirements_from_selection(
             bundle_ids, service_nums, pppc_services, team_id, existing_info
         )
         if not pppc_requirements:
             return []
 
-        # Read existing profile requirements
         existing_pppc_requirements = self._read_existing_pppc_profile_requirements(existing_info)
-
-        # Merge requirements
         all_pppc_requirements = self._merge_pppc_requirements(existing_pppc_requirements, pppc_requirements)
 
-        # Generate and save profile
-        profile_display_name = f"PPPC - Allow {self.munki_item_name}"
-        profile_data = templates.create_consolidated_pppc_profile(all_pppc_requirements, profile_display_name)
-        filename = f"PPPC - Allow {self.munki_item_name}.mobileconfig"
+        # Generate one profile per service and collect results
+        from ..profiles.profile_templates import ProfileTemplates
+        services: dict[str, list[dict[str, Any]]] = {}
+        for req in all_pppc_requirements:
+            services.setdefault(req['service'], []).append(req)
 
-        return self._save_manual_profile(profile_data, filename, 'PPPC')
+        saved_profiles = []
+        for service_key, reqs in services.items():
+            display_name_prefix = ProfileTemplates.PPPC_SERVICE_MAP.get(service_key)
+            if not display_name_prefix:
+                print(f"⚠️  Unknown PPPC service '{service_key}' — skipping")
+                continue
+            authz_label = 'Deny' if all(not r.get('allowed', True) for r in reqs) else 'Allow'
+            display_name = f"{display_name_prefix} - {authz_label} {self.munki_item_name}"
+            filename = f"{display_name_prefix} - {authz_label} {self.munki_item_name}.mobileconfig"
+            try:
+                profile_data = ProfileTemplates.create_per_service_pppc_profile(
+                    service_key, reqs, display_name
+                )
+                saved_profiles.extend(self._save_manual_profile(profile_data, filename, service_key))
+            except Exception as e:
+                print(f"⚠️  Skipping {service_key} profile — {e}")
+                logger.exception(f"Error generating manual PPPC profile for service '{service_key}'")
 
-    def _get_bundle_ids_for_manual_pppc(self, existing_info):
+        return saved_profiles
+
+    @staticmethod
+    def _get_bundle_ids_for_manual_pppc(existing_info: dict[str, Any]) -> list[str]:
         """Get bundle IDs for manual PPPC profile with interactive menu or manual entry."""
         print(BUNDLE_ID_SELECTION_HEADER)
         if existing_info['bundle_ids']:
@@ -419,7 +472,10 @@ class AutoUpdateTester:
                 print(f"  {i}. {bid}")
             print(f"  {len(existing_list) + 1}. Enter manually")
 
-            choice = input(f"Select bundle IDs (numbers comma-separated, e.g., 1,3 or choose {len(existing_list) + 1} for manual): ").strip()
+            choice = input(
+                f"Select bundle IDs (numbers comma-separated, e.g., 1,3"
+                f" or choose {len(existing_list) + 1} for manual): "
+            ).strip()
 
             if choice == str(len(existing_list) + 1):
                 # Manual entry
@@ -442,142 +498,229 @@ class AutoUpdateTester:
         # Parse bundle IDs
         return [bid.strip() for bid in bundle_ids_input.split(',')]
 
-    def _get_pppc_service_selection(self, bundle_ids):
-        """Get PPPC service selection from user."""
-        # Define available PPPC services with correct service keys (without kTCCService prefix)
-        # Note: Screen Recording, Camera, and Microphone are excluded:
-        # - Screen Recording: Handled via separate Screen Recording profile
-        # - Camera/Microphone: PPPC can only deny these permissions, not allow (manual only profiles)
+    @staticmethod
+    def _get_pppc_service_selection(bundle_ids: list[str]) -> tuple[dict[str, dict[str, Any]], list[str]]:
+        """Prompt for PPPC services; return (menu, valid service numbers entered, de-duplicated)."""
+        # MDM-manageable TCC services, all in PPPC_SERVICE_MAP. ScreenCapture (use the Screen Recording profile
+        # type) and AppleEvents (needs a receiver, generated by automated analysis) are not offered here.
+        # Camera and Microphone are deny-only via PPPC; all others support Allow.
         pppc_services = {
-            '1': {'service': 'SystemPolicyDocumentsFolder', 'name': 'Documents Folder'},
-            '2': {'service': 'SystemPolicyDesktopFolder', 'name': 'Desktop Folder'},
-            '3': {'service': 'SystemPolicyDownloadsFolder', 'name': 'Downloads Folder'},
-            '4': {'service': 'SystemPolicyNetworkVolumes', 'name': 'Network Volumes'},
-            '5': {'service': 'SystemPolicyRemovableVolumes', 'name': 'Removable Volumes'},
-            '6': {'service': 'SystemPolicyAllFiles', 'name': 'Full Disk Access'},
-            '7': {'service': 'Accessibility', 'name': 'Accessibility'},
-            '8': {'service': 'PostEvent', 'name': 'Automation (Send Events)'},
-            '9': {'service': 'SystemPolicyAppBundles', 'name': 'Control Other Applications'}
+            # File & folder access
+            '1':  {'service': 'SystemPolicyDocumentsFolder',  'name': 'Documents Folder'},
+            '2':  {'service': 'SystemPolicyDesktopFolder',    'name': 'Desktop Folder'},
+            '3':  {'service': 'SystemPolicyDownloadsFolder',  'name': 'Downloads Folder'},
+            '4':  {'service': 'SystemPolicyNetworkVolumes',   'name': 'Network Volumes'},
+            '5':  {'service': 'SystemPolicyRemovableVolumes', 'name': 'Removable Volumes'},
+            '6':  {'service': 'SystemPolicyAllFiles',         'name': 'Full Disk Access'},
+            '7':  {'service': 'SystemPolicyAppData',          'name': 'App Data'},
+            '8':  {'service': 'SystemPolicySysAdminFiles',    'name': 'Admin Files'},
+            '9':  {'service': 'SystemPolicyAppBundles',       'name': 'App Bundles'},
+            # Contacts, calendar & reminders
+            '10': {'service': 'AddressBook',                  'name': 'Contacts (Address Book)'},
+            '11': {'service': 'Calendar',                     'name': 'Calendar'},
+            '12': {'service': 'Reminders',                    'name': 'Reminders'},
+            # Media
+            '13': {'service': 'Photos',                       'name': 'Photos'},
+            '14': {'service': 'MediaLibrary',                 'name': 'Media Library'},
+            # Connectivity & sensors
+            '15': {'service': 'BluetoothAlways',              'name': 'Bluetooth'},
+            '16': {'service': 'Microphone',                   'name': 'Microphone (deny only)'},
+            '17': {'service': 'Camera',                       'name': 'Camera (deny only)'},
+            '18': {'service': 'SpeechRecognition',            'name': 'Speech Recognition'},
+            '19': {'service': 'ListenEvent',                  'name': 'Listen Event'},
+            # Automation & extensions
+            '20': {'service': 'Accessibility',                'name': 'Accessibility'},
+            '21': {'service': 'PostEvent',                    'name': 'Automation (Send Events)'},
+            '22': {'service': 'FileProviderPresence',         'name': 'File Provider Presence'},
         }
 
         print(f"\nSelect PPPC services for bundle IDs: {', '.join(bundle_ids)}")
         for key, value in pppc_services.items():
             print(f"{key}. {value['name']}")
 
-        selected_services = input("\nEnter service numbers (comma-separated, e.g., 1,7,9): ").strip()
+        selected_services = input("\nEnter service numbers (comma-separated, e.g., 1,7,20): ").strip()
         if not selected_services:
             return pppc_services, []
 
-        service_nums = [num.strip() for num in selected_services.split(',')]
+        entered = [num.strip() for num in selected_services.split(',') if num.strip()]
+        for num in dict.fromkeys(n for n in entered if n not in pppc_services):
+            print(f"⚠️  Ignoring unknown service number '{num}'")
+        service_nums = list(dict.fromkeys(num for num in entered if num in pppc_services))
+        if not service_nums:
+            print("No valid services selected")
         return pppc_services, service_nums
 
-    def _build_pppc_requirements_from_selection(self, bundle_ids, service_nums, pppc_services, team_id, existing_info):
+    @staticmethod
+    def _build_one_pppc_requirement(
+        bundle_id: str, service_info: dict[str, Any], team_id: str | None, app_name: str
+    ) -> dict[str, Any]:
+        """Build a single PPPC requirement dict from a service info entry."""
+        service = service_info['service']
+        allowed = service not in ['Camera', 'Microphone']
+        return {
+            'bundle_id': bundle_id,
+            'team_id': team_id,
+            'service': service,
+            'service_name': service_info['name'],
+            'app_name': app_name,
+            'allowed': allowed,
+        }
+
+    @staticmethod
+    def _build_pppc_requirements_from_selection(
+        bundle_ids: list[str], service_nums: list[str],
+        pppc_services: dict[str, dict[str, Any]], team_id: str | None,
+        existing_info: dict[str, Any]
+    ) -> list[dict[str, Any]]:
         """Build PPPC requirements from user selection."""
         pppc_requirements = []
         try:
             for bundle_id in bundle_ids:
-                # Get app name for this bundle ID from existing info or derive from bundle ID
-                app_name = None
-                if existing_info['app_names']:
-                    # Use the first available app name as a fallback
-                    app_name = list(existing_info['app_names'])[0]
-                else:
-                    # Derive app name from bundle ID (last component)
-                    app_name = bundle_id.split('.')[-1]
-
+                app_name = (
+                    next(iter(existing_info['app_names']))
+                    if existing_info['app_names']
+                    else bundle_id.split('.')[-1]
+                )
                 for num in service_nums:
                     if num in pppc_services:
-                        service = pppc_services[num]['service']
-                        # Camera and Microphone only support deny (allowed: False)
-                        # All other services support allow (allowed: True)
-                        allowed = False if service in ['Camera', 'Microphone'] else True
-
-                        pppc_requirements.append({
-                            'bundle_id': bundle_id,
-                            'team_id': team_id if team_id else None,
-                            'service': service,
-                            'service_name': pppc_services[num]['name'],
-                            'app_name': app_name,  # Add the missing app_name field
-                            'allowed': allowed,
-                            'code_requirement': f'identifier "{bundle_id}"'
-                        })
+                        req = AutoUpdateTester._build_one_pppc_requirement(
+                            bundle_id, pppc_services[num], team_id, app_name
+                        )
+                        pppc_requirements.append(req)
         except Exception as e:
             print(f"❌ Error parsing service selection: {e}")
             return []
-
         return pppc_requirements
 
-    def _read_existing_pppc_profile_requirements(self, existing_info):
-        """Read and parse existing PPPC profile requirements."""
-        existing_profile_path = Path(self.save_location) / self.munki_item_name / f"PPPC - Allow {self.munki_item_name}.mobileconfig"
+    def _read_existing_pppc_profile_requirements(self, existing_info: dict[str, Any]) -> list[dict[str, Any]]:
+        """Read and parse existing PPPC profile requirements.
+
+        Scans all .mobileconfig files in the munki item's output directory and
+        aggregates requirements from any that contain a TCC configuration-profile-policy
+        payload. This supports the per-service file layout where each service gets its
+        own file (e.g. 'Accessibility - Allow MyApp.mobileconfig').
+        """
+        import plistlib as _plistlib
+        profile_dir = Path(self.save_location) / self.munki_item_name
         existing_pppc_requirements = []
 
-        if not existing_profile_path.exists():
+        if not profile_dir.exists():
             return existing_pppc_requirements
 
         try:
-            import plistlib
-            with open(existing_profile_path, 'rb') as f:
-                existing_profile = plistlib.load(f)
+            mobileconfig_files = list(profile_dir.glob('*.mobileconfig'))
+        except Exception:
+            return existing_pppc_requirements
 
-            # Extract existing PPPC requirements from the privacy payload
-            for payload in existing_profile.get('PayloadContent', []):
-                if payload.get('PayloadType') == 'com.apple.TCC.configuration-profile-policy':
-                    for service in payload.get('Services', {}):
-                        for app_item in payload['Services'][service]:
-                            # Extract team ID from code requirement if present
-                            extracted_team_id = None
-                            code_req = app_item.get('CodeRequirement', '')
-                            # Team ID is in certificate leaf[subject.OU] = "TEAMID"
-                            if 'certificate leaf[subject.OU]' in code_req:
-                                try:
-                                    # Extract the team ID from after the = sign
-                                    team_part = code_req.split('certificate leaf[subject.OU]')[1]
-                                    # Team ID is between = and either end of string or next space/quote
-                                    team_part = team_part.split('=')[1].strip()
-                                    # Remove quotes and any trailing characters
-                                    extracted_team_id = team_part.strip('"').split()[0].strip('"')
-                                except (IndexError, AttributeError):
-                                    extracted_team_id = None
+        for existing_profile_path in mobileconfig_files:
+            try:
+                with open(existing_profile_path, 'rb') as f:
+                    existing_profile = _plistlib.load(f)
+                existing_pppc_requirements.extend(
+                    self._parse_pppc_profile_payloads(existing_profile, existing_info)
+                )
+            except Exception as e:
+                print(f"   ⚠️  Could not read existing profile {existing_profile_path.name}: {e}")
 
-                            # Get app name from existing info or derive from bundle ID
-                            if existing_info['app_names']:
-                                app_name = list(existing_info['app_names'])[0]
-                            else:
-                                app_name = app_item.get('Identifier', '').split('.')[-1]
-
-                            existing_pppc_requirements.append({
-                                'bundle_id': app_item.get('Identifier', ''),
-                                'service': service,
-                                'team_id': extracted_team_id,
-                                'allowed': app_item.get('Allowed', True),
-                                'code_requirement': code_req,
-                                'app_name': app_name
-                            })
-
-            print(f"   📋 Found existing PPPC profile with {len(existing_pppc_requirements)} permission(s)")
-
-        except Exception as e:
-            print(f"   ⚠️  Could not read existing PPPC profile: {e}")
+        if existing_pppc_requirements:
+            print(f"   📋 Found {len(existing_pppc_requirements)} existing PPPC permission(s)")
 
         return existing_pppc_requirements
 
-    def _merge_pppc_requirements(self, existing_pppc_requirements, pppc_requirements):
+    def _parse_pppc_profile_payloads(
+        self, existing_profile: dict[str, Any], existing_info: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        """Extract PPPC requirements from all TCC payloads in a single profile dict."""
+        requirements: list[dict[str, Any]] = []
+        for payload in existing_profile.get('PayloadContent', []):
+            if payload.get('PayloadType') != 'com.apple.TCC.configuration-profile-policy':
+                continue
+            for service, app_items in payload.get('Services', {}).items():
+                # ScreenCapture entries live in Screen Recording profiles, not PPPC
+                # profiles. Re-importing them here would cause a duplicate ScreenCapture
+                # PPPC profile to be generated on subsequent manual runs.
+                if service == 'ScreenCapture':
+                    continue
+                for app_item in app_items:
+                    req = self._build_pppc_req_from_app_item(app_item, service, existing_info)
+                    requirements.append(req)
+        return requirements
+
+    def _build_pppc_req_from_app_item(
+        self, app_item: dict[str, Any], service: str, existing_info: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Build a single PPPC requirement dict from a TCC payload app item."""
+        extracted_team_id = self._extract_team_id_from_code_req(
+            app_item.get('CodeRequirement', '')
+        )
+        if existing_info['app_names']:
+            app_name = next(iter(existing_info['app_names']))
+        else:
+            app_name = app_item.get('Identifier', '').split('.')[-1]
+        auth_value = app_item.get('Authorization', '')
+        allowed = (auth_value != 'Deny') if auth_value else app_item.get('Allowed', True)
+        req: dict[str, Any] = {
+            'bundle_id': app_item.get('Identifier', ''),
+            'service': service,
+            'team_id': extracted_team_id,
+            'allowed': allowed,
+            'app_name': app_name
+        }
+        if service == 'AppleEvents':
+            self._extract_ae_receiver_fields(app_item, req)
+        return req
+
+    @staticmethod
+    def _extract_team_id_from_code_req(code_req: str) -> str | None:
+        """Extract team ID from a CodeRequirement string containing CERT_LEAF_OU."""
+        if CERT_LEAF_OU not in code_req:
+            return None
+        try:
+            team_part = code_req.split(CERT_LEAF_OU)[1]
+            team_part = team_part.split('=')[1].strip()
+            return team_part.strip('"').split()[0].strip('"')
+        except (IndexError, AttributeError):
+            return None
+
+    def _extract_ae_receiver_fields(self, app_item: dict[str, Any], req: dict[str, Any]) -> None:
+        """Populate AEReceiver fields in req from an AppleEvents profile app_item dict."""
+        ae_receiver = app_item.get('AEReceiverIdentifier')
+        if not ae_receiver:
+            return
+        req['ae_receiver_bundle_id'] = ae_receiver
+        ae_team_id = self._extract_team_id_from_code_req(
+            app_item.get('AEReceiverCodeRequirement', '')
+        )
+        if ae_team_id:
+            req['ae_receiver_team_id'] = ae_team_id
+
+    @staticmethod
+    def _merge_pppc_requirements(
+        existing_pppc_requirements: list[dict[str, Any]], pppc_requirements: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
         """Merge existing and new PPPC requirements, removing duplicates."""
-        all_pppc_requirements = existing_pppc_requirements.copy()
-        existing_keys = {(req['bundle_id'], req['service']) for req in existing_pppc_requirements}
+        # Build a dict so we can replace stale allowed values when authorization changes.
+        # Include ae_receiver_bundle_id in the key so multiple AppleEvents receivers for the
+        # same app are preserved rather than collapsed into a single entry.
+        merged: dict[tuple[str, str, str], dict[str, Any]] = {
+            (req['bundle_id'], req['service'], req.get('ae_receiver_bundle_id', '')): req
+            for req in existing_pppc_requirements
+        }
 
         for new_req in pppc_requirements:
-            key = (new_req['bundle_id'], new_req['service'])
-            if key not in existing_keys:
-                all_pppc_requirements.append(new_req)
+            key = (new_req['bundle_id'], new_req['service'], new_req.get('ae_receiver_bundle_id', ''))
+            existing = merged.get(key)
+            if existing is None or existing.get('allowed') != new_req.get('allowed'):
+                merged[key] = new_req
 
+        all_pppc_requirements = list(merged.values())
         if len(all_pppc_requirements) > len(pppc_requirements):
             print(f"   🔄 Merging with existing profile - total permissions: {len(all_pppc_requirements)}")
 
         return all_pppc_requirements
 
-    def _get_bundle_ids_from_user(self, existing_info):
+    @staticmethod
+    def _get_bundle_ids_from_user(existing_info: dict[str, Any]) -> list[str]:
         """Get bundle IDs from user with support for existing selections.
 
         Returns:
@@ -613,14 +756,17 @@ class AutoUpdateTester:
 
         return [bid.strip() for bid in bundle_ids_input.split(',')]
 
-    def _read_existing_notifications_profile(self):
+    def _read_existing_notifications_profile(self) -> list[str]:
         """Read existing notifications profile to get current bundle IDs.
 
         Returns:
             list: List of existing bundle IDs
         """
-        existing_profile_path = Path(self.save_location) / self.munki_item_name / f"Notifications - Allow {self.munki_item_name}.mobileconfig"
-        existing_bundle_ids = []
+        existing_profile_path = (
+            Path(self.save_location) / self.munki_item_name
+            / f"Notifications - Allow {self.munki_item_name}.mobileconfig"
+        )
+        existing_bundle_ids: list[str] = []
 
         if not existing_profile_path.exists():
             return existing_bundle_ids
@@ -630,11 +776,13 @@ class AutoUpdateTester:
             with open(existing_profile_path, 'rb') as f:
                 existing_profile = plistlib.load(f)
 
-            for payload in existing_profile.get('PayloadContent', []):
-                if payload.get('PayloadType') == 'com.apple.notificationsettings':
-                    for app_item in payload.get('NotificationSettings', []):
-                        if app_item.get('BundleIdentifier'):
-                            existing_bundle_ids.append(app_item['BundleIdentifier'])
+            existing_bundle_ids = [
+                app_item['BundleIdentifier']
+                for payload in existing_profile.get('PayloadContent', [])
+                if payload.get('PayloadType') == 'com.apple.notificationsettings'
+                for app_item in payload.get('NotificationSettings', [])
+                if app_item.get('BundleIdentifier')
+            ]
 
             print(f"   📋 Found existing notifications profile with {len(existing_bundle_ids)} bundle IDs")
 
@@ -643,7 +791,9 @@ class AutoUpdateTester:
 
         return existing_bundle_ids
 
-    def _generate_manual_notifications_profile(self, templates, existing_info):
+    def _generate_manual_notifications_profile(
+        self, templates: ProfileTemplates, existing_info: dict[str, Any]
+    ) -> list[dict[str, Any]]:
         """Generate manual Notifications profile with support for multiple bundle IDs."""
         print("Notifications Profile Generation")
         print("This pre-authorizes applications to send notifications.")
@@ -675,7 +825,9 @@ class AutoUpdateTester:
 
         return self._save_manual_profile(profile_data, filename, 'notifications')
 
-    def _generate_manual_system_extensions_profile(self, templates, existing_info):
+    def _generate_manual_system_extensions_profile(
+        self, templates: ProfileTemplates, existing_info: dict[str, Any]
+    ) -> list[dict[str, Any]]:
         """Generate manual System Extensions profile."""
         print("System Extensions Profile Generation")
         print("This allows system extensions to be loaded without user approval.")
@@ -698,7 +850,9 @@ class AutoUpdateTester:
 
         return self._save_manual_profile(profile_data, filename, 'system_extensions')
 
-    def _generate_manual_kernel_extensions_profile(self, templates, existing_info):
+    def _generate_manual_kernel_extensions_profile(
+        self, templates: ProfileTemplates, existing_info: dict[str, Any]
+    ) -> list[dict[str, Any]]:
         """Generate manual Kernel Extensions profile."""
         print("Kernel Extensions Profile Generation")
         print("This allows kernel extensions to be loaded without user approval.")
@@ -727,7 +881,9 @@ class AutoUpdateTester:
 
         return self._save_manual_profile(profile_data, filename, 'kernel_extensions')
 
-    def _generate_manual_screen_recording_profile(self, templates, existing_info):
+    def _generate_manual_screen_recording_profile(
+        self, templates: ProfileTemplates, existing_info: dict[str, Any]
+    ) -> list[dict[str, Any]]:
         """Generate manual Screen Recording profile with support for multiple bundle IDs."""
         print("Screen Recording Profile Generation")
         print("This allows applications to record the screen without user prompts.")
@@ -740,38 +896,9 @@ class AutoUpdateTester:
 
         # Get bundle IDs (support comma-separated list like PPPC and notifications)
         print(BUNDLE_ID_SELECTION_HEADER)
-        if existing_info['bundle_ids']:
-            existing_list = list(existing_info['bundle_ids'])
-            print("Existing bundle ids:")
-            for i, bid in enumerate(existing_list, 1):
-                print(f"  {i}. {bid}")
-            print(f"  {len(existing_list) + 1}. Enter manually")
-
-            choice = input(f"Select bundle id (1-{len(existing_list) + 1}): ").strip()
-
-            if choice == str(len(existing_list) + 1):
-                # Manual entry - support comma-separated
-                bundle_ids_input = input(ENTER_BUNDLE_IDS_PROMPT).strip()
-            else:
-                # Single selection from existing
-                try:
-                    selected_index = int(choice) - 1
-                    if 0 <= selected_index < len(existing_list):
-                        bundle_ids_input = existing_list[selected_index]
-                    else:
-                        print(INVALID_SELECTION_MSG)
-                        return []
-                except ValueError:
-                    print(INVALID_SELECTION_MSG)
-                    return []
-        else:
-            bundle_ids_input = input(ENTER_BUNDLE_IDS_PROMPT).strip()
-
-        if not bundle_ids_input:
+        bundle_ids = self._get_bundle_ids_from_user(existing_info)
+        if not bundle_ids:
             return []
-
-        # Parse bundle IDs (support comma-separated for multiple apps)
-        bundle_ids = [bid.strip() for bid in bundle_ids_input.split(',')]
 
         team_id = self._prompt_with_existing("Team ID (optional)", existing_info['team_ids'], "")
         app_name = self._prompt_with_existing(APP_NAME_LABEL, existing_info['app_names'], bundle_ids[0].split('.')[-1])
@@ -795,7 +922,9 @@ class AutoUpdateTester:
 
         return self._save_manual_profile(profile_data, filename, 'screen_recording')
 
-    def _generate_manual_content_filter_profile(self, templates, existing_info):
+    def _generate_manual_content_filter_profile(
+        self, templates: ProfileTemplates, existing_info: dict[str, Any]
+    ) -> list[dict[str, Any]]:
         """Generate manual Content Filter profile."""
         print("Content Filter Profile Generation")
         print("This allows content filter extensions to be used without user approval.")
@@ -806,11 +935,11 @@ class AutoUpdateTester:
         if existing_info['team_ids']:
             print(f"Existing Team IDs found: {', '.join(existing_info['team_ids'])}")
 
-        bundle_id = self._prompt_with_existing("Bundle ID", existing_info['bundle_ids'])
+        bundle_id = self._prompt_with_existing(BUNDLE_ID_LABEL, existing_info['bundle_ids'])
         if not bundle_id:
             return []
 
-        team_id = self._prompt_with_existing("Team ID", existing_info['team_ids'])
+        team_id = self._prompt_with_existing(TEAM_ID_LABEL, existing_info['team_ids'])
         if not team_id:
             return []
 
@@ -823,7 +952,9 @@ class AutoUpdateTester:
 
         return self._save_manual_profile(profile_data, filename, 'content_filter')
 
-    def _generate_manual_managed_login_items_profile(self, templates, existing_info):
+    def _generate_manual_managed_login_items_profile(
+        self, templates: ProfileTemplates, existing_info: dict[str, Any]
+    ) -> list[dict[str, Any]]:
         """Generate manual Managed Login Items profile."""
         print("Managed Login Items Profile Generation")
         print("This allows login items to be managed without user interaction.")
@@ -834,11 +965,11 @@ class AutoUpdateTester:
         if existing_info['team_ids']:
             print(f"Existing Team IDs found: {', '.join(existing_info['team_ids'])}")
 
-        bundle_id = self._prompt_with_existing("Bundle ID", existing_info['bundle_ids'])
+        bundle_id = self._prompt_with_existing(BUNDLE_ID_LABEL, existing_info['bundle_ids'])
         if not bundle_id:
             return []
 
-        team_id = self._prompt_with_existing("Team ID", existing_info['team_ids'])
+        team_id = self._prompt_with_existing(TEAM_ID_LABEL, existing_info['team_ids'])
         if not team_id:
             return []
 
@@ -858,34 +989,78 @@ class AutoUpdateTester:
 
         return self._save_manual_profile(profile_data, filename, 'managed_login_items')
 
-    def _prompt_with_existing(self, prompt_text, existing_values, default=""):
-        """Prompt user with existing values as options."""
-        if existing_values:
-            existing_list = list(existing_values)
-            if len(existing_list) == 1:
-                default_value = existing_list[0]
-                response = input(f"{prompt_text} (default: {default_value}): ").strip()
-                return response if response else default_value
-            else:
-                print(f"\nExisting {prompt_text.lower()}s:")
-                for i, value in enumerate(existing_list, 1):
-                    print(f"  {i}. {value}")
-                print(f"  {len(existing_list) + 1}. Enter manually")
+    def _generate_manual_file_provider_auto_enablement_profile(
+        self, existing_info: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        """Generate manual File Provider Auto-Enablement profile (com.apple.fileproviderd, macOS 26.4+)."""
+        from ..profiles.profile_templates import ProfileTemplates
 
-                choice = input(f"Select {prompt_text.lower()} (1-{len(existing_list) + 1}): ").strip()
-                try:
-                    choice_idx = int(choice) - 1
-                    if 0 <= choice_idx < len(existing_list):
-                        return existing_list[choice_idx]
-                    elif choice_idx == len(existing_list):
-                        return input(f"Enter {prompt_text.lower()}: ").strip()
-                except ValueError:
-                    pass
+        print("File Provider Auto-Enablement Profile Generation")
+        print("Suppresses the 'Enable [App]' sync popup for users (macOS 26.4+).")
+
+        if existing_info['bundle_ids']:
+            print(f"\nExisting Bundle IDs found: {', '.join(existing_info['bundle_ids'])}")
+        if existing_info['team_ids']:
+            print(f"Existing Team IDs found: {', '.join(existing_info['team_ids'])}")
+
+        bundle_id = self._prompt_with_existing(BUNDLE_ID_LABEL, existing_info['bundle_ids'])
+        if not bundle_id:
+            return []
+
+        team_id = self._prompt_with_existing(TEAM_ID_LABEL, existing_info['team_ids'])
+        if not team_id:
+            return []
+
+        app_name = self._prompt_with_existing(APP_NAME_LABEL, existing_info['app_names'], bundle_id.split('.')[-1])
+
+        profile_data = ProfileTemplates.create_file_provider_auto_enablement_profile(app_name, bundle_id, team_id)
+        filename = f"File Provider Auto-Enablement - Allow {self.munki_item_name}.mobileconfig"
+
+        return self._save_manual_profile(profile_data, filename, 'File Provider Auto-Enablement')
+
+    @staticmethod
+    def _choose_existing_value(prompt_text: str, existing_list: list[str]) -> Optional[str]:
+        """Let the user pick one of several existing values or enter one; None if the choice is invalid."""
+        print(f"\nExisting {prompt_text.lower()}s:")
+        for i, value in enumerate(existing_list, 1):
+            print(f"  {i}. {value}")
+        print(f"  {len(existing_list) + 1}. Enter manually")
+
+        choice = input(f"Select {prompt_text.lower()} (1-{len(existing_list) + 1}): ").strip()
+        try:
+            choice_idx = int(choice) - 1
+        except ValueError:
+            return None
+        chosen = None
+        if 0 <= choice_idx < len(existing_list):
+            chosen = existing_list[choice_idx]
+        elif choice_idx == len(existing_list):
+            chosen = input(f"Enter {prompt_text.lower()}: ").strip()
+        return chosen
+
+    @staticmethod
+    def _prompt_with_existing(prompt_text: str, existing_values: Iterable[str], default: str = "") -> str:
+        """Prompt user with existing values as options."""
+        existing_list = list(existing_values) if existing_values else []
+        if len(existing_list) == 1:
+            default_value = existing_list[0]
+            response = input(f"{prompt_text} (default: {default_value}): ").strip()
+            return response if response else default_value
+        if len(existing_list) > 1:
+            chosen = AutoUpdateTester._choose_existing_value(prompt_text, existing_list)
+            if chosen is not None:
+                return chosen
 
         return input(f"{prompt_text}{f' (default: {default})' if default else ''}: ").strip() or default
 
-    def _save_manual_profile(self, profile_data, filename, profile_type):
-        """Save a manually generated profile using the same logic as auto-generated profiles."""
+    def _save_manual_profile(
+        self, profile_data: dict[str, Any], filename: str, profile_type: str
+    ) -> list[dict[str, Any]]:
+        """Save a manually generated profile using the same logic as auto-generated profiles.
+
+        Returns a list of profile_info dicts (one element on success, empty on failure).
+        Callers must use extend() not append() since the return is always a list.
+        """
         try:
             # Use the same saving logic as the main profile generator
             from ..profiles.profile_generator import ProfileGenerator
@@ -903,8 +1078,8 @@ class AutoUpdateTester:
                 'profile': profile_data
             }
 
-            # Save the profile
-            saved_files = temp_generator.save_profiles([profile_info])
+            # Save the profile file only — the EA script is generated separately afterwards.
+            saved_files = temp_generator.save_profiles([profile_info], generate_resources=False)
 
             if saved_files:
                 return [profile_info]
@@ -914,10 +1089,10 @@ class AutoUpdateTester:
 
         except Exception as e:
             print(f"❌ Error saving manual profile: {e}")
-            logger.error(f"Error saving manual profile {filename}: {e}")
+            logger.exception(f"Error saving manual profile {filename}")
             return []
 
-    def prompt_manual_ea_generation(self, save_location, clean_munki_name):
+    def prompt_manual_ea_generation(self, save_location: str, clean_munki_name: str) -> Optional[str]:
         """
         Prompt user to generate Extension Attribute for manual installation.
 
@@ -1044,7 +1219,7 @@ class AutoUpdateTester:
 
         return ea_script_path
 
-    def _extract_pkg_receipts_from_analysis(self):
+    def _extract_pkg_receipts_from_analysis(self) -> list[dict[str, str]]:
         """Extract package receipt information from package analysis data."""
         pkg_receipts = []
 
@@ -1073,7 +1248,8 @@ class AutoUpdateTester:
                 comp_version = comp_info.get('version', '').strip()
                 comp_name = component.get('name', '').strip()
 
-                if comp_id and comp_id != package_id:  # Avoid duplicates
+                # Avoid duplicates
+                if comp_id and comp_id != package_id:
                     pkg_receipts.append({
                         'package_id': comp_id,
                         'version': comp_version,
@@ -1082,47 +1258,44 @@ class AutoUpdateTester:
 
         return pkg_receipts
 
-    def _extract_app_bundles_from_analysis(self):
-        """Extract application bundle information from previous analyses."""
-        app_bundles = []
+    @staticmethod
+    def _add_app_bundle(
+        app_bundles: list[dict[str, str]], app_path: str, bundle_id: str, team_id: str, skip_duplicates: bool = False
+    ) -> None:
+        """Add an installed .app bundle to app_bundles, optionally skipping one already listed."""
+        if not (app_path and os.path.exists(app_path) and app_path.endswith('.app')):
+            return
+        if skip_duplicates and any(app['app_path'] == app_path for app in app_bundles):
+            return
+        app_bundles.append({
+            'app_path': app_path,
+            'app_name': os.path.basename(app_path).replace('.app', ''),
+            'bundle_id': bundle_id,
+            'team_id': team_id
+        })
 
-        if not hasattr(self, 'report_data'):
-            return app_bundles
+    def _extract_app_bundles_from_analysis(self) -> list[dict[str, str]]:
+        """Extract application bundle information from previous analyses."""
+        app_bundles: list[dict[str, str]] = []
+        report_data = getattr(self, 'report_data', {})
 
         # Collect from application analyses
-        if 'application_analyses' in self.report_data:
-            for analysis in self.report_data['application_analyses']:
-                app_path = analysis.get('app_path', '')
-                if app_path and os.path.exists(app_path) and app_path.endswith('.app'):
-                    app_name = os.path.basename(app_path).replace('.app', '')
-                    code_signing = analysis.get('code_signing', {})
+        for analysis in report_data.get('application_analyses', []):
+            code_signing = analysis.get('code_signing', {})
+            self._add_app_bundle(app_bundles, analysis.get('app_path', ''), code_signing.get('bundle_id', ''),
+                                 code_signing.get('team_id', ''))
 
-                    app_bundles.append({
-                        'app_path': app_path,
-                        'app_name': app_name,
-                        'bundle_id': code_signing.get('bundle_id', ''),
-                        'team_id': code_signing.get('team_id', '')
-                    })
-
-        # Collect from code signing results (dragged apps)
-        if 'code_signing_results' in self.report_data:
-            for result in self.report_data['code_signing_results']:
-                app_path = result.get('path', '')
-                if app_path and os.path.exists(app_path) and app_path.endswith('.app'):
-                    app_name = os.path.basename(app_path).replace('.app', '')
-
-                    # Avoid duplicates
-                    if not any(app['app_path'] == app_path for app in app_bundles):
-                        app_bundles.append({
-                            'app_path': app_path,
-                            'app_name': app_name,
-                            'bundle_id': result.get('bundle_id', ''),
-                            'team_id': result.get('team_id', '')
-                        })
+        # Collect from code signing results (dragged apps), avoiding duplicates
+        for result in report_data.get('code_signing_results', []):
+            self._add_app_bundle(app_bundles, result.get('path', ''), result.get('bundle_id', ''),
+                                 result.get('team_id', ''), skip_duplicates=True)
 
         return app_bundles
 
-    def _handle_drag_drop_ea(self, ea_gen, clean_munki_name, munki_folder):
+    @staticmethod
+    def _handle_drag_drop_ea(
+        ea_gen: ExtensionAttributeGenerator, clean_munki_name: str, munki_folder: str
+    ) -> Optional[str]:
         """Handle drag and drop for EA generation."""
         print("\nDrag and drop an application here (or press Enter to cancel):")
         app_path = input().strip()
@@ -1134,8 +1307,10 @@ class AutoUpdateTester:
         # Clean up the path - remove quotes and unescape shell-escaped characters
         # macOS terminal escapes special chars like |, &, (, ), etc. with backslashes
         import re
-        app_path = app_path.strip('"').strip("'")  # Remove surrounding quotes
-        app_path = re.sub(r'\\(.)', r'\1', app_path)  # Remove escape backslashes
+        # Remove surrounding quotes
+        app_path = app_path.strip('"').strip("'")
+        # Remove escape backslashes
+        app_path = re.sub(r'\\(.)', r'\1', app_path)
 
         if not os.path.exists(app_path):
             print(f"❌ Error: Application not found at {app_path}")
@@ -1173,7 +1348,7 @@ class AutoUpdateTester:
         return ea_script_path
 
 
-def main():
+def main() -> None:
     """Main entry point for the application."""
     if os.geteuid() != 0:
         print("This script must be run as root!")
@@ -1187,7 +1362,13 @@ def main():
 
     print(f"\n📦 Installation Method: {installation_method}")
 
-    # Check if method is supported
+    # Reject an unknown method before the key checks, which can take time and prompt
+    if installation_method not in _INSTALLATION_METHODS:
+        print(f"\n❌ Unknown installation method: {installation_method}")
+        sys.exit(1)
+
+    validate_api_keys(config)
+
     if installation_method == 'munki_standard':
         return main_munki_standard_install()
 
@@ -1201,15 +1382,50 @@ def main():
     if installation_method == 'manual':
         # Manual installation workflow - no Munki operations
         return main_manual_install()
-    elif installation_method == 'munki_local':
-        # Munki local manifest workflow (current implementation)
-        return main_munki_local_install()
+    # Munki local manifest workflow (current implementation)
+    return main_munki_local_install()
+
+
+def _generate_manual_profiles_and_ea(tester: AutoUpdateTester, save_location: str, clean_munki_name: str) -> None:
+    """Offer manual configuration profile and Extension Attribute generation after a manual install."""
+    print("\n\n=== Configuration Profile Generation ===")
+    print("Drag and drop applications to analyze for configuration profiles")
+    print("(Press Enter without input when done)\n")
+
+    # Pass the save_location and clean_munki_name separately
+    manual_profiles = tester.prompt_manual_profile_generation(save_location, clean_munki_name)
+    if manual_profiles:
+        print(f"   ✅ Generated {len(manual_profiles)} manual profile(s)")
+
+    # Extension Attribute generation
+    print("\n\n=== Extension Attribute Generation ===")
+    tester.prompt_manual_ea_generation(save_location, clean_munki_name)
+
+
+def _save_manual_install_report(tester: AutoUpdateTester, clean_munki_name: str, output_folder: Path) -> None:
+    """Generate the report for a manual install and save it, with its AI risk assessment, in output_folder."""
+    print("\nGenerating final report...")
+    report = tester.generate_report(f"Manual Installation - {clean_munki_name}")
+
+    # Save report to the output folder
+    report_filename = (
+        f"install_audit_{clean_munki_name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.md"
+    )
+    report_path = output_folder / report_filename
+    vendor_docs = tester.report_data.get('vendor_docs')
+
+    try:
+        with open(report_path, 'w') as f:
+            f.write(report)
+    except Exception as e:
+        logger.exception("Error saving report to %s", report_path)
+        print(f"❌ Error saving report: {e}")
     else:
-        print(f"\n❌ Unknown installation method: {installation_method}")
-        sys.exit(1)
+        print(f"✅ Report saved to: {report_path}")
+        _add_ai_risk_assessment(clean_munki_name, report, report_path, output_folder, vendor_docs)
 
 
-def main_manual_install():
+def main_manual_install() -> None:
     """Main workflow for manual user-driven installations."""
     print("\n=== Manual Installation Workflow ===")
     print("You will install the application manually while we monitor security events.\n")
@@ -1246,7 +1462,9 @@ def main_manual_install():
         AppAnalyzer,
         ProfileGenerator
     ):
-        def __init__(self):
+        """Tester for manual installs: the base tester plus the modules that monitor and report on them."""
+
+        def __init__(self) -> None:
             AutoUpdateTester.__init__(self, catalog_name="manual")
             ManualInstaller.__init__(self)
             SecurityMonitoring.__init__(self)
@@ -1279,25 +1497,14 @@ def main_manual_install():
         # Profile enhancement is handled via _enhance_profiles_with_system_data()
         # which uses filtered BTM changes from system_changes.login_items
 
-        # Configuration profile generation
-        print("\n\n=== Configuration Profile Generation ===")
-        print("Drag and drop applications to analyze for configuration profiles")
-        print("(Press Enter without input when done)\n")
-
         # Get clean munki name from tester (already cleaned in manual_installer.py)
         clean_munki_name = getattr(tester, 'clean_munki_name', 'ManualInstall')
 
         # Create output folder for this installation
-        from pathlib import Path
         output_folder = Path(save_location) / clean_munki_name
         output_folder.mkdir(parents=True, exist_ok=True)
 
-        # Pass the save_location (not output_folder) and clean_munki_name separately
-        tester.prompt_manual_profile_generation(save_location, clean_munki_name)
-
-        # Extension Attribute generation
-        print("\n\n=== Extension Attribute Generation ===")
-        tester.prompt_manual_ea_generation(save_location, clean_munki_name)
+        _generate_manual_profiles_and_ea(tester, save_location, clean_munki_name)
 
         # Display completion message with uninstallation instructions
         print("\n\n✅ Manual installation testing completed successfully")
@@ -1307,22 +1514,7 @@ def main_manual_install():
         print("   No automated uninstallation is performed for manual installs.")
         print("=" * 60)
 
-        # Generate and save report
-        print("\nGenerating final report...")
-        report = tester.generate_report(f"Manual Installation - {clean_munki_name}")
-
-        # Save report to the output folder
-        report_filename = (
-            f"install_audit_{clean_munki_name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.md"
-        )
-        report_path = output_folder / report_filename
-
-        try:
-            with open(report_path, 'w') as f:
-                f.write(report)
-            print(f"✅ Report saved to: {report_path}")
-        except Exception as e:
-            print(f"❌ Error saving report: {e}")
+        _save_manual_install_report(tester, clean_munki_name, output_folder)
 
         print("\n" + "=" * 60)
         print("Manual Installation Testing Complete!")
@@ -1332,12 +1524,12 @@ def main_manual_install():
         print("\n\nTesting interrupted by user")
         sys.exit(1)
     except Exception as e:
-        logger.error(f"Error in manual install workflow: {e}", exc_info=True)
+        logger.exception("Error in manual install workflow")
         print(f"\n❌ Error: {e}")
         sys.exit(1)
 
 
-def _reset_munki_manifest():
+def _reset_munki_manifest() -> None:
     """Reset the Munki manifest by deleting it if it exists."""
     config = get_config()
     manifest_name = config.get_munki_manifest_name()
@@ -1354,7 +1546,7 @@ def _reset_munki_manifest():
         sys.exit(1)
 
 
-def _setup_tester_and_catalog():
+def _setup_tester_and_catalog() -> tuple[AutoUpdateTester, str, str]:
     """Set up the CompositeTester and select catalog.
 
     Returns:
@@ -1398,20 +1590,26 @@ def _setup_tester_and_catalog():
         AppAnalyzer,
         ProfileGenerator
     ):
-        def __init__(self, catalog_name="testing"):
+        """Tester for Munki installs: the base tester plus the modules that install, monitor and report."""
+
+        def __init__(self, catalog_name: str = "testing") -> None:
             # Initialize all parent classes with catalog name where applicable
             AutoUpdateTester.__init__(self, catalog_name)
             CatalogManager.__init__(self, catalog_name)
-            MunkiInstaller.__init__(self)  # Initialize MunkiInstaller for catalog item tracking
-            ManualInstaller.__init__(self)  # Initialize ManualInstaller
-            SecurityMonitoring.__init__(self)  # Initialize SecurityMonitoring for DHS VirusTotal flag
+            # MunkiInstaller tracks the catalog item
+            MunkiInstaller.__init__(self)
+            ManualInstaller.__init__(self)
+            # SecurityMonitoring sets the DHS VirusTotal flag
+            SecurityMonitoring.__init__(self)
             AppAnalyzer.__init__(self)
             # ProfileGenerator needs output_directory and munki_item_name, will be set later
             ProfileGenerator.__init__(self, output_directory=None, munki_item_name=None)
             ReportGenerator.__init__(self)
             OutputParser.__init__(self)
 
-        def save_profiles(self, profiles=None):
+        def save_profiles(
+            self, profiles: Optional[list[dict[str, Any]]] = None, generate_resources: bool = True
+        ) -> list[str]:
             """
             Override save_profiles to inject catalog item before saving.
             """
@@ -1420,7 +1618,7 @@ def _setup_tester_and_catalog():
                 ProfileGenerator.set_catalog_item(self, self.current_catalog_item)
 
             # Call the parent ProfileGenerator save_profiles method
-            return ProfileGenerator.save_profiles(self, profiles)
+            return ProfileGenerator.save_profiles(self, profiles, generate_resources)
 
     # First, let's do a preliminary catalog update to populate the catalogs directory
     # We'll use a temporary tester just for this initial update
@@ -1456,7 +1654,9 @@ def _setup_tester_and_catalog():
     return tester, selected_catalog, save_location
 
 
-def _select_item_from_catalog(tester, selected_catalog):
+def _select_item_from_catalog(
+    tester: AutoUpdateTester, selected_catalog: str
+) -> tuple[dict[str, Any], str, str, str, list[dict[str, Any]]]:
     """Select an item from the catalog interactively.
 
     Args:
@@ -1522,7 +1722,9 @@ def _select_item_from_catalog(tester, selected_catalog):
         sys.exit(1)
 
 
-def _extract_and_generate_enhanced_profiles(tester, app_path, bundle_id, team_id):
+def _extract_and_generate_enhanced_profiles(
+    tester: AutoUpdateTester, app_path: Optional[str], bundle_id: Optional[str], team_id: Optional[str]
+) -> bool:
     """Extract app info and generate enhanced profiles.
 
     Args:
@@ -1561,7 +1763,7 @@ def _extract_and_generate_enhanced_profiles(tester, app_path, bundle_id, team_id
     return False
 
 
-def _extract_codesign_info(app_path):
+def _extract_codesign_info(app_path: str) -> tuple[Optional[str], Optional[str]]:
     """Extract bundle ID and team ID from codesign output.
 
     Args:
@@ -1593,7 +1795,35 @@ def _extract_codesign_info(app_path):
         return None, None
 
 
-def _extract_apps_from_btm_changes(login_items):
+def _btm_item_fields(item: dict[str, Any]) -> tuple[str, str, str]:
+    """The identifier, team ID and executable path of a BTM login item (the details list is a fallback)."""
+    values = {
+        'identifier': item.get('identifier', ''),
+        'team_id': item.get('team_identifier', ''),
+        'executable_path': item.get('executable_path', ''),
+    }
+    prefixes = {'Identifier: ': 'identifier', 'Team Identifier: ': 'team_id', 'Executable Path: ': 'executable_path'}
+
+    # Also check details array as fallback (for backwards compatibility)
+    for detail in item.get('details', []):
+        if not isinstance(detail, str):
+            continue
+        for prefix, key in prefixes.items():
+            if detail.startswith(prefix) and not values[key]:
+                values[key] = detail.replace(prefix, '')
+                break
+    return values['identifier'], values['team_id'], values['executable_path']
+
+
+def _btm_bundle_id(identifier: str) -> Optional[str]:
+    """The bundle ID in a BTM identifier, without the numeric prefix legacy agents have ("8.com.vendor.app")."""
+    if not identifier or identifier.count('.') < 2:
+        return None
+    parts = identifier.split('.', 1)
+    return parts[1] if parts[0].isdigit() and len(parts) > 1 else identifier
+
+
+def _extract_apps_from_btm_changes(login_items: list[Any]) -> dict[str, tuple[str, str, str]]:
     """Extract unique apps from BTM login item changes.
 
     Args:
@@ -1609,43 +1839,11 @@ def _extract_apps_from_btm_changes(login_items):
         if not isinstance(item, dict):
             continue
 
-        # Get identifier - this could be the BTM identifier
-        identifier = item.get('identifier', '')
-        name = item.get('name', '')
-
-        # Get parsed fields from item data
-        team_id = item.get('team_identifier', '')
-        executable_path = item.get('executable_path', '')
-        bundle_id = None
-
-        # Also check details array as fallback (for backwards compatibility)
-        details = item.get('details', [])
-        for detail in details:
-            if isinstance(detail, str):
-                if detail.startswith('Identifier: ') and not identifier:
-                    identifier = detail.replace('Identifier: ', '')
-                elif detail.startswith('Team Identifier: ') and not team_id:
-                    team_id = detail.replace('Team Identifier: ', '')
-                elif detail.startswith('Executable Path: ') and not executable_path:
-                    executable_path = detail.replace('Executable Path: ', '')
-
-        # For legacy agents, the identifier format is like "8.com.veikk.tabletdrivercenter"
-        # Extract the actual bundle ID (remove the "8." prefix)
-        if identifier and identifier.count('.') >= 2:
-            # Check if it starts with a number prefix like "8.", "16.", etc.
-            parts = identifier.split('.', 1)
-            if parts[0].isdigit() and len(parts) > 1:
-                bundle_id = parts[1]
-            else:
-                bundle_id = identifier
+        identifier, team_id, executable_path = _btm_item_fields(item)
+        bundle_id = _btm_bundle_id(identifier)
 
         # Use the name as the app key
-        if name:
-            app_name = name
-        elif bundle_id:
-            app_name = bundle_id
-        else:
-            app_name = identifier
+        app_name = item.get('name', '') or bundle_id or identifier
 
         if bundle_id and app_name:
             apps[app_name] = (bundle_id, team_id, executable_path)
@@ -1653,7 +1851,7 @@ def _extract_apps_from_btm_changes(login_items):
     return apps
 
 
-def _find_app_from_executable_path(executable_path):
+def _find_app_from_executable_path(executable_path: Optional[str]) -> Optional[str]:
     """Try to find an app bundle from an executable path.
 
     Args:
@@ -1667,7 +1865,8 @@ def _find_app_from_executable_path(executable_path):
 
     # Walk up the path looking for a .app bundle
     current_path = executable_path
-    for _ in range(10):  # Limit depth to prevent infinite loops
+    # Limit depth to prevent infinite loops
+    for _ in range(10):
         current_path = os.path.dirname(current_path)
         if not current_path or current_path == '/':
             break
@@ -1678,7 +1877,77 @@ def _find_app_from_executable_path(executable_path):
     return None
 
 
-def _generate_enhanced_profiles_workflow(tester):
+def _collect_analysed_apps(report_data: dict[str, Any], unique_apps: dict[str, _AppEntry]) -> None:
+    """Add the apps from the application analyses that have a bundle ID and a team ID."""
+    for analysis in report_data.get('application_analyses', []):
+        app_path = analysis.get('app_path', '')
+        if not (app_path and os.path.exists(app_path)):
+            continue
+
+        code_signing = analysis.get('code_signing', {})
+        bundle_id = code_signing.get('bundle_id', '')
+        team_id = code_signing.get('team_id', '')
+
+        if bundle_id and team_id:
+            unique_apps[bundle_id] = (app_path, bundle_id, team_id)
+
+
+def _collect_dragged_apps(report_data: dict[str, Any], unique_apps: dict[str, _AppEntry]) -> None:
+    """Add the dragged apps (code signing results) that aren't in unique_apps yet."""
+    for result in report_data.get('code_signing_results', []):
+        app_path = result.get('path', '')
+        if not (app_path and os.path.exists(app_path)):
+            continue
+
+        # Extract bundle_id and team_id if not already in unique_apps
+        bundle_id, team_id = _extract_codesign_info(app_path)
+        if bundle_id and team_id and bundle_id not in unique_apps:
+            unique_apps[bundle_id] = (app_path, bundle_id, team_id)
+
+
+def _collect_btm_team_apps(
+    apps_from_btm: dict[str, tuple[str, str, str]], unique_apps: dict[str, _AppEntry]
+) -> None:
+    """Add one entry per team for the login items of teams no dragged app covers (one consolidated profile)."""
+    # Group items by team_id to consolidate related apps
+    team_groups: dict[str, list[tuple[str, str, str]]] = {}
+    for app_name, (bundle_id, team_id, executable_path) in apps_from_btm.items():
+        if team_id:
+            team_groups.setdefault(team_id, []).append((app_name, bundle_id, executable_path))
+
+    for team_id, apps_list in team_groups.items():
+        # Check if this team_id is already covered by a dragged app
+        team_already_covered = any(
+            existing_team_id == team_id
+            for _, _, existing_team_id in unique_apps.values()
+        )
+        if team_already_covered:
+            continue
+
+        # Use the first app as the representative
+        _, _, executable_path = apps_list[0]
+        app_path = _find_app_from_executable_path(executable_path)
+
+        # For BTM-discovered items we want ALL items from this team, so pass None as bundle_id
+        # to disable filtering by bundle_id, but keep team_id
+        unique_apps[team_id] = (app_path, None, team_id)
+        app_names = ', '.join([name for name, _, _ in apps_list])
+        print(f"   ✅ Found {len(apps_list)} login item(s) for team {team_id}: {app_names}")
+
+
+def _collect_btm_apps_without_team(
+    apps_from_btm: dict[str, tuple[str, str, str]], unique_apps: dict[str, _AppEntry]
+) -> None:
+    """Add the login items that have no team ID."""
+    items_without_team = [(name, bid, path) for name, (bid, tid, path) in apps_from_btm.items() if not tid]
+    for app_name, bundle_id, executable_path in items_without_team:
+        if bundle_id and bundle_id not in unique_apps:
+            app_path = _find_app_from_executable_path(executable_path)
+            unique_apps[bundle_id] = (app_path, bundle_id, None)
+            print(f"   ✅ Found login item without team ID: {app_name} ({bundle_id})")
+
+
+def _generate_enhanced_profiles_workflow(tester: AutoUpdateTester) -> None:
     """Generate enhanced profiles with fallback logic.
 
     Args:
@@ -1687,84 +1956,25 @@ def _generate_enhanced_profiles_workflow(tester):
     print("\n\nGenerating enhanced configuration profiles with system data")
     print("=" * 60)
 
+    report_data = getattr(tester, 'report_data', {})
+
     # Collect unique applications from both sources to avoid duplicates
-    unique_apps = {}  # key: bundle_id, value: (app_path, bundle_id, team_id)
+    # Keyed by bundle_id, or by team_id for the login items of a team; see _AppEntry for the values
+    unique_apps: dict[str, _AppEntry] = {}
+    _collect_analysed_apps(report_data, unique_apps)
+    _collect_dragged_apps(report_data, unique_apps)
 
-    # Collect from application analyses
-    if hasattr(tester, 'report_data') and 'application_analyses' in tester.report_data:
-        for analysis in tester.report_data['application_analyses']:
-            app_path = analysis.get('app_path', '')
-            if not (app_path and os.path.exists(app_path)):
-                continue
+    # Extract apps from BTM changes (consolidate login items by team, even if apps were dragged)
+    login_items = report_data.get('system_changes', {}).get('login_items', [])
+    if login_items:
+        if not unique_apps:
+            print("   📋 No dragged apps found - extracting apps from detected login items...")
+        else:
+            print("   📋 Checking for additional login items not covered by dragged apps...")
 
-            code_signing = analysis.get('code_signing', {})
-            bundle_id = code_signing.get('bundle_id', '')
-            team_id = code_signing.get('team_id', '')
-
-            if bundle_id and team_id:
-                unique_apps[bundle_id] = (app_path, bundle_id, team_id)
-
-    # Collect from code signing results (dragged apps)
-    if hasattr(tester, 'report_data') and 'code_signing_results' in tester.report_data:
-        for result in tester.report_data['code_signing_results']:
-            app_path = result.get('path', '')
-            if not (app_path and os.path.exists(app_path)):
-                continue
-
-            # Extract bundle_id and team_id if not already in unique_apps
-            bundle_id, team_id = _extract_codesign_info(app_path)
-            if bundle_id and team_id and bundle_id not in unique_apps:
-                unique_apps[bundle_id] = (app_path, bundle_id, team_id)
-
-    # NEW: Extract apps from BTM changes (consolidate login items by team, even if apps were dragged)
-    if hasattr(tester, 'report_data') and 'system_changes' in tester.report_data:
-        system_changes = tester.report_data['system_changes']
-        login_items = system_changes.get('login_items', [])
-
-        if login_items:
-            if not unique_apps:
-                print("   📋 No dragged apps found - extracting apps from detected login items...")
-            else:
-                print("   📋 Checking for additional login items not covered by dragged apps...")
-
-            apps_from_btm = _extract_apps_from_btm_changes(login_items)
-
-            # Group items by team_id to consolidate related apps
-            team_groups = {}
-            for app_name, (bundle_id, team_id, executable_path) in apps_from_btm.items():
-                if team_id:
-                    if team_id not in team_groups:
-                        team_groups[team_id] = []
-                    team_groups[team_id].append((app_name, bundle_id, executable_path))
-
-            # For each team, create one entry that will generate a consolidated profile
-            for team_id, apps_list in team_groups.items():
-                # Check if this team_id is already covered by a dragged app
-                team_already_covered = any(
-                    existing_team_id == team_id
-                    for _, _, existing_team_id in unique_apps.values()
-                )
-
-                if not team_already_covered:
-                    # Use the first app as the representative
-                    app_name, bundle_id, executable_path = apps_list[0]
-                    app_path = _find_app_from_executable_path(executable_path)
-
-                    # For BTM-discovered items, we DON'T want to filter by bundle_id
-                    # We want ALL items from this team, so we pass None as bundle_id to disable filtering
-                    # Pass None as bundle_id to disable filtering, but keep team_id
-                    unique_apps[team_id] = (app_path, None, team_id)
-                    app_names = ', '.join([name for name, _, _ in apps_list])
-                    print(f"   ✅ Found {len(apps_list)} login item(s) for team {team_id}: {app_names}")
-
-            # Handle items without team_id separately
-            items_without_team = [(name, bid, path) for name, (bid, tid, path) in apps_from_btm.items() if not tid]
-            if items_without_team:
-                for app_name, bundle_id, executable_path in items_without_team:
-                    if bundle_id and bundle_id not in unique_apps:
-                        app_path = _find_app_from_executable_path(executable_path)
-                        unique_apps[bundle_id] = (app_path, bundle_id, None)
-                        print(f"   ✅ Found login item without team ID: {app_name} ({bundle_id})")
+        apps_from_btm = _extract_apps_from_btm_changes(login_items)
+        _collect_btm_team_apps(apps_from_btm, unique_apps)
+        _collect_btm_apps_without_team(apps_from_btm, unique_apps)
 
     # Process unique applications
     if not unique_apps:
@@ -1787,7 +1997,25 @@ def _generate_enhanced_profiles_workflow(tester):
         print("   ℹ️  No enhanced profiles generated - no login items or launch agents detected")
 
 
-def _generate_ea_and_recipe(tester, item_name, save_location):
+def _generate_ea_script(tester: AutoUpdateTester, item_name: str, munki_folder: Path) -> Optional[str]:
+    """Generate the Extension Attribute script if the config allows it; return its path."""
+    if not get_config().is_ea_creation_enabled():
+        print("   ℹ️  Extension Attribute creation disabled in config - skipping")
+        return None
+
+    from ..profiles.ea_generator import ExtensionAttributeGenerator
+    ea_result = ExtensionAttributeGenerator().generate_extension_attribute(
+        catalog_item=tester.current_catalog_item,
+        munki_name=item_name,
+        output_dir=str(munki_folder)
+    )
+    if not ea_result['generated']:
+        return None
+    print(f"   ✅ Generated Extension Attribute: {os.path.basename(ea_result['path'])}")
+    return ea_result['path']
+
+
+def _generate_ea(tester: AutoUpdateTester, item_name: str, save_location: str) -> None:
     """Generate Extension Attribute.
 
     Args:
@@ -1798,32 +2026,94 @@ def _generate_ea_and_recipe(tester, item_name, save_location):
     if not hasattr(tester, 'current_catalog_item') or not tester.current_catalog_item:
         return
 
-    from ..profiles.ea_generator import ExtensionAttributeGenerator
-
     # Use the munki folder that was already created or will be created
     clean_munki_name = item_name.replace(' ', '_').replace('.app', '').replace('/', '_').replace('\\', '_')
     munki_folder = Path(save_location) / clean_munki_name
     from ..utils.file_helpers import FileHelpers
     FileHelpers.create_directory_with_permissions(munki_folder)
 
-    # Generate Extension Attribute
-    config = get_config()
-    if config.is_ea_creation_enabled():
-        ea_gen = ExtensionAttributeGenerator()
-        ea_result = ea_gen.generate_extension_attribute(
-            catalog_item=tester.current_catalog_item,
-            munki_name=item_name,
-            output_dir=str(munki_folder)
-        )
+    _generate_ea_script(tester, item_name, munki_folder)
 
-        if ea_result['generated']:
-            ea_script_path = ea_result['path']
-            print(f"   ✅ Generated Extension Attribute: {os.path.basename(ea_script_path)}")
+
+class _ReportingTester(Protocol):
+    """The parts of the composite tester the report helpers below use."""
+
+    report_data: dict[str, Any]
+
+    @staticmethod
+    def create_directory_with_permissions(directory_path: Path) -> bool:
+        """Create a directory owned by the console user (FileHelpers)."""
+
+    @staticmethod
+    def set_file_permissions(file_path: Path, permissions: int = 0o777) -> bool:
+        """Set a file's permissions (FileHelpers)."""
+
+
+def _install_declined(tester: _ReportingTester) -> bool:
+    """True if the user stopped the install at the install media review prompt."""
+    return (tester.report_data.get('install_media_analysis') or {}).get('install_confirmed') is False
+
+
+def _write_scripts(tester: _ReportingTester, folder: Path, scripts: dict[str, str]) -> tuple[list[str], str]:
+    """Write each script into folder (mode 644); return (paths written, '') or (paths written so far, error)."""
+    saved: list[str] = []
+    error = ''
+    try:
+        for key, text in scripts.items():
+            path = folder / f"{key}.sh"
+            path.write_text(text, encoding="utf-8")
+            # 644: only the owner can write them, but anyone can read them, and the save folder is 777, so any
+            # local user can replace them - review them before they go into a pkginfo (they run as root there)
+            tester.set_file_permissions(path, 0o644)
+            saved.append(str(path))
+            print(f"   💾 Suggested {key} saved: {path}")
+    except OSError as e:
+        error = str(e)
+    return saved, error
+
+
+def _save_uninstall_scripts(tester: _ReportingTester, folder: Path) -> None:
+    """
+    Write the suggested preuninstall/postuninstall scripts (if any) to folder; record where they went.
+
+    A failure to write them is reported and doesn't stop the run - the report still has the scripts.
+    """
+    suggested = (tester.report_data.get('uninstall_analysis') or {}).get('suggested') or {}
+    scripts = {key: text for key, text in suggested.items() if key.endswith('_script') and text}
+    saved: list[str] = []
+    error = ''
+    if not scripts:
+        return
+    if tester.create_directory_with_permissions(folder):
+        saved, error = _write_scripts(tester, folder, scripts)
     else:
-        print("   ℹ️  Extension Attribute creation disabled in config - skipping")
+        error = f"could not create {folder}"
+    if error:
+        logger.warning("Could not save the suggested uninstall scripts: %s", error)
+        print(f"   ⚠️  Could not save the suggested uninstall scripts ({error}) - they are in the report")
+    if saved:
+        suggested['saved'] = saved
 
 
-def _generate_and_save_final_report(tester, item_name, item_arch, item_version, save_location):
+def _add_ai_risk_assessment(title: str, report: str, report_path: Union[str, Path],
+                            report_folder: Union[str, Path], vendor_docs: Optional[dict[str, Any]] = None) -> None:
+    """Have the on-device model assess the report just saved at report_path (inside report_folder) and add a summary."""
+    error = ''
+    try:
+        result = ReportRiskAssessor(console_user=current_console_user()).assess_report_file(
+            title, report, report_path, report_folder, vendor_docs=vendor_docs)
+        if result.get('status') == 'error':
+            error = result.get('reason', 'unknown error')
+    except Exception as e:
+        error = str(e) or type(e).__name__
+    if error:
+        logger.error("AI risk assessment failed: %s", error)
+        print(f"   ⚠️  AI risk assessment failed: {error}")
+
+
+def _generate_and_save_final_report(
+    tester: AutoUpdateTester, item_name: str, item_arch: str, item_version: str, save_location: str
+) -> Path:
     """Generate and save the final test report.
 
     Args:
@@ -1861,13 +2151,16 @@ def _generate_and_save_final_report(tester, item_name, item_arch, item_version, 
     FileHelpers.set_file_permissions(report_path)
 
     print(f"✅ Report generated: {report_path.absolute()}")
+
+    # AI risk and behaviour summary of the whole report, written into the top of it
+    _add_ai_risk_assessment(item_name, report, report_path, munki_folder, tester.report_data.get('vendor_docs'))
     print(f"   📁 All files saved to: {munki_folder.absolute()}")
 
     return report_path
 
 
 
-def _run_munki_install_workflow(tester, selected_catalog, save_location):
+def _run_munki_install_workflow(tester: AutoUpdateTester, selected_catalog: str, save_location: str) -> None:
     """Shared install/test/uninstall workflow used by both Munki methods."""
     try:
         # Select item from catalog
@@ -1887,6 +2180,15 @@ def _run_munki_install_workflow(tester, selected_catalog, save_location):
                 )
                 print(f"\n✅ Installation of {item_name} completed")
                 print("  Please verify the application is installed and functions correctly")
+            elif _install_declined(tester):
+                tester.report_data["test_results"].append(
+                    f"Installation of {item_name} cancelled after the install media review"
+                )
+                print(f"\n🛑 Installation of {item_name} cancelled - skipping testing, profiles and uninstall")
+                print(RESTORING_SECURITY_TOOLS_MSG)
+                tester._manage_security_tool_states(action="restore")
+                _generate_and_save_final_report(tester, item_name, item_arch, item_version, save_location)
+                return
             else:
                 tester.report_data["test_results"].append(
                     f"Failed to install/test {item_name} (version: {item_version})"
@@ -1902,8 +2204,8 @@ def _run_munki_install_workflow(tester, selected_catalog, save_location):
             # Generate enhanced profiles with fallback logic
             _generate_enhanced_profiles_workflow(tester)
 
-            # Generate EA and recipe
-            _generate_ea_and_recipe(tester, item_name, save_location)
+            # Generate EA
+            _generate_ea(tester, item_name, save_location)
 
             input(f"\n\nReady to Uninstall {item_name}? (Press Enter to continue, Ctrl+C to cancel)")
             if tester.uninstall_app(item_name):
@@ -1918,6 +2220,9 @@ def _run_munki_install_workflow(tester, selected_catalog, save_location):
                 )
                 print(f"\n❌ Uninstallation of {item_name} failed")
                 print("  Please check the logs for details")
+
+            # Save any suggested pre/post-uninstall scripts next to the report
+            _save_uninstall_scripts(tester, Path(save_location) / clean_munki_name)
 
             # After uninstallation and before report generation, restore security tool states
             print(RESTORING_SECURITY_TOOLS_MSG)
@@ -1952,7 +2257,7 @@ def _run_munki_install_workflow(tester, selected_catalog, save_location):
         sys.exit(1)
 
 
-def main_munki_standard_install():
+def main_munki_standard_install() -> None:
     """Main workflow for standard Munki installations.
 
     Similar to the local manifest flow but operates on an existing manifest
@@ -1982,7 +2287,7 @@ def main_munki_standard_install():
     _run_munki_install_workflow(tester, selected_catalog, save_location)
 
 
-def main_munki_local_install():
+def main_munki_local_install() -> None:
     """Main workflow for Munki local manifest installations."""
     print("\n=== Munki Local Manifest Workflow ===\n")
 

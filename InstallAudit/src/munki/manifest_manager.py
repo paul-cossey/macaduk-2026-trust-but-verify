@@ -18,6 +18,7 @@ may contain special characters (spaces, serial-number formats, etc.).
 import os
 import plistlib
 import logging
+from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +35,7 @@ class ManifestManager:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def get_available_manifests():
+    def get_available_manifests() -> list[str]:
         """Return a sorted list of valid manifest filenames found on disk.
 
         Scans ``/Library/Managed Installs/manifests/`` for files that can be
@@ -63,7 +64,7 @@ class ManifestManager:
         return sorted(manifests)
 
     @staticmethod
-    def resolve_manifest_path(manifest_name):
+    def resolve_manifest_path(manifest_name: str) -> str:
         """Resolve a manifest name to its actual path on disk.
 
         Handles the common case where the manifest file may or may not
@@ -100,7 +101,8 @@ class ManifestManager:
                 return with_ext
             if os.path.exists(without_ext):
                 return without_ext
-            return with_ext  # default to the explicit name
+            # default to the explicit name
+            return with_ext
 
         # Name does NOT end with .plist — try both variants
         with_ext = os.path.join(MANIFESTS_DIR, f"{safe_name}{PLIST_EXT}")
@@ -118,7 +120,7 @@ class ManifestManager:
     # Interactive manifest selection
     # ------------------------------------------------------------------
 
-    def select_manifest_interactive(self):
+    def select_manifest_interactive(self) -> Optional[str]:
         """Prompt the user to choose a manifest from those on disk.
 
         Displays a numbered menu of available manifests and allows the
@@ -140,7 +142,8 @@ class ManifestManager:
         self._print_manifest_menu(manifests, default_idx)
         return self._prompt_manifest_selection(manifests, default_idx)
 
-    def _find_default_manifest_index(self, manifests):
+    @staticmethod
+    def _find_default_manifest_index(manifests: list[str]) -> Optional[int]:
         """Return the index of the configured default manifest, or ``None``."""
         try:
             from ..core.config_manager import get_config
@@ -156,7 +159,7 @@ class ManifestManager:
         return None
 
     @staticmethod
-    def _print_manifest_menu(manifests, default_idx):
+    def _print_manifest_menu(manifests: list[str], default_idx: Optional[int]) -> None:
         """Print the numbered manifest menu."""
         print("Available manifests:\n")
         for idx, name in enumerate(manifests):
@@ -166,7 +169,7 @@ class ManifestManager:
             print("\n  (* = configured default)")
         print()
 
-    def _prompt_manifest_selection(self, manifests, default_idx):
+    def _prompt_manifest_selection(self, manifests: list[str], default_idx: Optional[int]) -> Optional[str]:
         """Read user input and return the selected manifest path."""
         prompt = "Select manifest"
         if default_idx is not None:
@@ -195,7 +198,7 @@ class ManifestManager:
         return None
 
     @staticmethod
-    def _select_default_manifest(manifests, default_idx):
+    def _select_default_manifest(manifests: list[str], default_idx: Optional[int]) -> Optional[str]:
         """Return the default manifest path when the user presses Enter."""
         if default_idx is not None:
             selected = manifests[default_idx]
@@ -214,7 +217,7 @@ class ManifestManager:
     # Manifest update / cleanup
     # ------------------------------------------------------------------
 
-    def _update_manifest(self, item_name, action="install"):
+    def _update_manifest(self, item_name: str, action: str = "install") -> bool:
         """Update the manifest to add *item_name* for install or uninstall.
 
         Works with both local-only manifests (which already have
@@ -234,11 +237,11 @@ class ManifestManager:
 
             return True
         except Exception as e:
-            logger.error(f"Error updating manifest: {e}")
+            logger.exception("Error updating manifest")
             print(f"❌ Error updating manifest: {e}")
             return False
 
-    def _read_or_create_manifest(self):
+    def _read_or_create_manifest(self) -> dict[str, Any]:
         """Read existing manifest from disk or return empty dict."""
         if os.path.exists(self.manifest_path):
             with open(self.manifest_path, 'rb') as f:
@@ -249,7 +252,7 @@ class ManifestManager:
         return {}
 
     @staticmethod
-    def _ensure_manifest_keys(manifest_data):
+    def _ensure_manifest_keys(manifest_data: dict[str, Any]) -> None:
         """Ensure managed_installs and managed_uninstalls keys exist."""
         if 'managed_installs' not in manifest_data:
             manifest_data['managed_installs'] = []
@@ -257,7 +260,7 @@ class ManifestManager:
             manifest_data['managed_uninstalls'] = []
 
     @staticmethod
-    def _apply_manifest_action(manifest_data, item_name, action):
+    def _apply_manifest_action(manifest_data: dict[str, Any], item_name: str, action: str) -> None:
         """Add *item_name* to the appropriate manifest list."""
         if action == "install":
             print(f"- Adding {item_name} to managed_installs")
@@ -265,14 +268,15 @@ class ManifestManager:
                 manifest_data['managed_installs'].append(item_name)
                 if item_name in manifest_data['managed_uninstalls']:
                     manifest_data['managed_uninstalls'].remove(item_name)
-        else:  # uninstall
+        else:
+            # uninstall
             print(f"- Adding {item_name} to managed_uninstalls")
             if item_name not in manifest_data['managed_uninstalls']:
                 manifest_data['managed_uninstalls'].append(item_name)
                 if item_name in manifest_data['managed_installs']:
                     manifest_data['managed_installs'].remove(item_name)
 
-    def _cleanup_manifest_item(self, item_name):
+    def _cleanup_manifest_item(self, item_name: str) -> bool:
         """Remove *item_name* from both managed arrays.
 
         Called after loop checks pass so the manifest is left in a clean
@@ -302,11 +306,11 @@ class ManifestManager:
 
             return True
         except Exception as e:
-            logger.error(f"Error cleaning up manifest: {e}")
+            logger.exception("Error cleaning up manifest")
             print(f"❌ Error cleaning up manifest: {e}")
             return False
 
-    def _restore_manifest(self):
+    def _restore_manifest(self) -> bool:
         """Restore original manifest"""
         try:
             if hasattr(self, 'original_manifest'):
@@ -315,6 +319,6 @@ class ManifestManager:
                 logger.info("Original manifest restored")
                 return True
             return False
-        except Exception as e:
-            logger.error(f"Error restoring manifest: {e}")
+        except Exception:
+            logger.exception("Error restoring manifest")
             return False

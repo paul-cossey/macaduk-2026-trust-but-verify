@@ -7,13 +7,16 @@ This module generates configuration profiles based on application analysis resul
 using the templates defined in profile_templates.py.
 """
 
+from __future__ import annotations
+
 import os
 import plistlib
 import logging
 from pathlib import Path
-from typing import Dict, List, Any, Optional, Tuple
+from typing import Any
 
 from .profile_templates import ProfileTemplates
+from .profile_validator import validate_profiles
 from .ea_generator import ExtensionAttributeGenerator
 
 logger = logging.getLogger(__name__)
@@ -26,7 +29,7 @@ class ProfileGenerator:
     MANAGED_LOGIN_ITEMS = 'Managed Login Items'
     SERVICE_MANAGEMENT_PAYLOAD_TYPE = 'com.apple.servicemanagement'
 
-    def __init__(self, output_directory: str = None, munki_item_name: str = None):
+    def __init__(self, output_directory: str | None = None, munki_item_name: str | None = None) -> None:
         """
         Initialize the ProfileGenerator.
 
@@ -38,9 +41,10 @@ class ProfileGenerator:
         self.munki_item_name = munki_item_name
         self.templates = ProfileTemplates()
         self.generated_profiles = []
-        self.catalog_item = None  # Store catalog item for EA generation
+        # Store catalog item for EA generation
+        self.catalog_item = None
 
-    def set_catalog_item(self, catalog_item: Dict):
+    def set_catalog_item(self, catalog_item: dict[str, Any]) -> None:
         """
         Set the catalog item data for EA generation.
 
@@ -50,7 +54,9 @@ class ProfileGenerator:
         self.catalog_item = catalog_item
         logger.debug(f"Catalog item set for {self.munki_item_name}")
 
-    def generate_profiles_from_analysis(self, application_analyses: List[Dict], security_events: Optional[List[Dict]] = None) -> List[Dict]:
+    def generate_profiles_from_analysis(
+        self, application_analyses: list[dict[str, Any]], security_events: list[dict[str, Any]] | None = None
+    ) -> list[dict[str, Any]]:
         """Generate consolidated configuration profiles from application analyses and security events."""
         if not application_analyses:
             return []
@@ -64,6 +70,7 @@ class ProfileGenerator:
             consolidated_kernel_extensions,
             consolidated_content_filter,
             consolidated_login_items,
+            consolidated_file_provider,
             non_manageable_permissions
         ) = self._collect_requirements_from_analyses(application_analyses)
 
@@ -83,105 +90,87 @@ class ProfileGenerator:
         self._generate_system_extensions_profile(consolidated_system_extensions, generated_profiles)
         self._generate_kernel_extensions_profile(consolidated_kernel_extensions, generated_profiles)
         self._generate_content_filter_profile(consolidated_content_filter, generated_profiles)
+        self._generate_file_provider_auto_enablement_profile(consolidated_file_provider, generated_profiles)
 
         self.generated_profiles = generated_profiles
         return generated_profiles
 
-    def _collect_requirements_from_analyses(self, application_analyses: List[Dict]):
+    def _collect_requirements_from_analyses(
+        self, application_analyses: list[dict[str, Any]]
+    ) -> tuple[Any, ...]:
         """Collect all requirements across all applications."""
-        consolidated_pppc = []
-        consolidated_screen_recording = []
-        consolidated_notifications = []
-        consolidated_system_extensions = []
-        consolidated_kernel_extensions = []
-        consolidated_content_filter = []
-        consolidated_login_items = []
-
-        # Track non-manageable permissions for warnings
-        non_manageable_permissions = {
-            'bluetooth': [],
-            'camera': [],
-            'microphone': [],
-            'location': [],
-            'apple_events_receiver_unknown': []
+        acc: dict[str, Any] = {
+            'pppc': [], 'screen_recording': [], 'notifications': [],
+            'system_extensions': [], 'kernel_extensions': [], 'content_filter': [],
+            'login_items': [], 'file_provider': [],
+            'non_manageable': {'location': [], 'apple_events_receiver_unknown': []}
         }
-
-        # Process each application analysis
         for analysis in application_analyses:
-            app_name = analysis.get('app_name', 'Unknown')
-            required_profiles = analysis.get('required_profiles', {})
-            bundle_id = analysis.get('code_signing', {}).get('bundle_id', '')
-            team_id = analysis.get('code_signing', {}).get('team_id', '')
-
-            # Collect PPPC requirements
-            if required_profiles.get('pppc'):
-                pppc_results, non_manageable_permissions = self._process_pppc_requirements(
-                    app_name, bundle_id, team_id,
-                    required_profiles['pppc'],
-                    non_manageable_permissions
-                )
-                consolidated_pppc.extend(pppc_results)
-
-            # Collect Screen Recording requirements
-            if required_profiles.get('screen_recording'):
-                consolidated_screen_recording.append({
-                    'app_name': app_name,
-                    'bundle_id': bundle_id,
-                    'team_id': team_id
-                })
-
-            # Collect other profile types
-            if required_profiles.get('notifications'):
-                consolidated_notifications.append({
-                    'app_name': app_name,
-                    'bundle_id': bundle_id,
-                    'team_id': team_id
-                })
-
-            if required_profiles.get('system_extensions'):
-                consolidated_system_extensions.extend([{
-                    'app_name': app_name,
-                    'team_id': ext.get('team_id', team_id),
-                    'extension_data': ext,
-                    'extension_bundles': required_profiles.get('system_extension_bundles', [])
-                } for ext in required_profiles['system_extensions']])
-
-            if required_profiles.get('kernel_extensions'):
-                consolidated_kernel_extensions.extend([{
-                    'app_name': app_name,
-                    'team_id': kext.get('team_id', team_id),
-                    'extension_data': kext
-                } for kext in required_profiles['kernel_extensions']])
-
-            if required_profiles.get('content_filter'):
-                consolidated_content_filter.append({
-                    'app_name': app_name,
-                    'bundle_id': bundle_id,
-                    'team_id': team_id,
-                    'extensions': required_profiles.get('content_filter_extensions', [])
-                })
-
-            if required_profiles.get('managed_login_items'):
-                consolidated_login_items.extend([{
-                    'app_name': app_name,
-                    'item_data': item
-                } for item in required_profiles['managed_login_items']])
-
+            self._collect_from_single_analysis(analysis, acc)
         return (
-            consolidated_pppc,
-            consolidated_screen_recording,
-            consolidated_notifications,
-            consolidated_system_extensions,
-            consolidated_kernel_extensions,
-            consolidated_content_filter,
-            consolidated_login_items,
-            non_manageable_permissions
+            acc['pppc'], acc['screen_recording'], acc['notifications'],
+            acc['system_extensions'], acc['kernel_extensions'], acc['content_filter'],
+            acc['login_items'], acc['file_provider'], acc['non_manageable']
         )
 
+    def _collect_from_single_analysis(self, analysis: dict[str, Any], acc: dict[str, Any]) -> None:
+        """Accumulate requirements from one analysis dict into the running totals."""
+        app_name = analysis.get('app_name', 'Unknown')
+        required_profiles = analysis.get('required_profiles', {})
+        bundle_id = analysis.get('code_signing', {}).get('bundle_id', '')
+        team_id = analysis.get('code_signing', {}).get('team_id', '')
+        designated_requirement = analysis.get('code_signing', {}).get('designated_requirement', '')
+
+        if required_profiles.get('pppc'):
+            pppc_results, acc['non_manageable'] = self._process_pppc_requirements(
+                app_name, bundle_id, team_id,
+                required_profiles['pppc'], acc['non_manageable'], designated_requirement
+            )
+            acc['pppc'].extend(pppc_results)
+
+        if required_profiles.get('screen_recording'):
+            acc['screen_recording'].append({
+                'app_name': app_name, 'bundle_id': bundle_id,
+                'team_id': team_id, 'designated_requirement': designated_requirement
+            })
+
+        if required_profiles.get('notifications'):
+            acc['notifications'].append({'app_name': app_name, 'bundle_id': bundle_id, 'team_id': team_id})
+
+        if required_profiles.get('system_extensions'):
+            acc['system_extensions'].extend([{
+                'app_name': app_name, 'team_id': ext.get('team_id', team_id),
+                'extension_data': ext,
+                'extension_bundles': required_profiles.get('system_extension_bundles', [])
+            } for ext in required_profiles['system_extensions']])
+
+        if required_profiles.get('kernel_extensions'):
+            acc['kernel_extensions'].extend([{
+                'app_name': app_name, 'team_id': kext.get('team_id', team_id), 'extension_data': kext
+            } for kext in required_profiles['kernel_extensions']])
+
+        if required_profiles.get('content_filter'):
+            acc['content_filter'].append({
+                'app_name': app_name, 'bundle_id': bundle_id, 'team_id': team_id,
+                'designated_requirement': designated_requirement,
+                'extensions': required_profiles.get('content_filter_extensions', [])
+            })
+
+        if required_profiles.get('managed_login_items'):
+            acc['login_items'].extend([
+                {'app_name': app_name, 'item_data': item}
+                for item in required_profiles['managed_login_items']
+            ])
+
+        if required_profiles.get('file_provider_auto_enablement'):
+            acc['file_provider'].append({'app_name': app_name, 'bundle_id': bundle_id, 'team_id': team_id})
+
+    @staticmethod
     def _process_pppc_requirements(
-        self, app_name: str, bundle_id: str, team_id: str,
-        pppc_reqs: List[Dict], non_manageable_permissions: Dict
-    ) -> Tuple[List[Dict], Dict]:
+        app_name: str, bundle_id: str, team_id: str,
+        pppc_reqs: list[dict[str, Any]], non_manageable_permissions: dict[str, Any],
+        designated_requirement: str = ''
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         """Process PPPC requirements and track non-manageable permissions.
 
         Args:
@@ -199,36 +188,31 @@ class ProfileGenerator:
         for pppc_req in pppc_reqs:
             # Check for non-manageable permissions and add to warnings
             service = pppc_req.get('service', '')
-            if 'bluetooth' in service.lower():
-                non_manageable_permissions['bluetooth'].append(app_name)
-                continue  # Bluetooth is not a valid TCC/PPPC service
-            elif 'camera' in service.lower():
-                non_manageable_permissions['camera'].append(app_name)
-                continue  # Skip adding to PPPC profile
-            elif 'microphone' in service.lower():
-                non_manageable_permissions['microphone'].append(app_name)
-                continue  # Skip adding to PPPC profile
-            elif 'location' in service.lower():
+            if 'location' in service.lower():
                 non_manageable_permissions['location'].append(app_name)
-                continue  # Location is not a valid TCC/PPPC service
+                # Location cannot be managed via MDM PPPC profiles
+                continue
             elif service == 'AppleEvents' and not pppc_req.get('ae_receiver_bundle_id'):
                 # AppleEvents without receiver - add to warnings instead of profile
                 non_manageable_permissions['apple_events_receiver_unknown'].append(app_name)
-                continue  # Skip adding to PPPC profile
-
-            # Add manageable PPPC requirement
+                # Skip adding to PPPC profile
+                continue
+            # Add manageable PPPC requirement (preserve allowed flag for deny-only services)
             consolidated_pppc.append({
                 'app_name': app_name,
                 'service': pppc_req['service'],
                 'bundle_id': bundle_id,
                 'team_id': team_id,
+                'allowed': pppc_req.get('allowed', True),
+                'designated_requirement': designated_requirement,
                 'ae_receiver_bundle_id': pppc_req.get('ae_receiver_bundle_id'),
                 'ae_receiver_team_id': pppc_req.get('ae_receiver_team_id')
             })
 
         return consolidated_pppc, non_manageable_permissions
 
-    def _process_security_events_for_login_items(self, security_events: List[Dict]) -> List[Dict]:
+    @staticmethod
+    def _process_security_events_for_login_items(security_events: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Process security events and extract BlockBlock daemon events as managed login items."""
         login_items = []
 
@@ -261,80 +245,162 @@ class ProfileGenerator:
 
         return login_items
 
-    def _generate_pppc_profile(self, consolidated_pppc: List[Dict], non_manageable_permissions: Dict, generated_profiles: List[Dict]):
-        """Generate consolidated PPPC profile."""
-        if consolidated_pppc:
-            try:
-                # Use munki item name if available, otherwise use generic name
-                if self.munki_item_name:
-                    clean_name = self.munki_item_name.replace('.app', '').replace(' ', '_').replace('/', '_').replace('\\', '_')
-                    display_name = f"PPPC - Allow {clean_name}"
-                    filename = f"PPPC - Allow {clean_name}.mobileconfig"
-                else:
-                    display_name = None  # Let template generate default name
-                    filename = "PPPC - Consolidated Applications.mobileconfig"
+    def _generate_pppc_profile(
+        self, consolidated_pppc: list[dict[str, Any]], non_manageable_permissions: dict[str, Any],
+        generated_profiles: list[dict[str, Any]]
+    ) -> None:
+        """Generate one configuration profile per PPPC service."""
+        has_warnings = any(non_manageable_permissions.values())
 
-                profile = self.templates.create_consolidated_pppc_profile(consolidated_pppc, display_name)
-                generated_profiles.append({
-                    'type': 'PPPC',
-                    'filename': filename,
-                    'profile': profile,
-                    'apps': [req['app_name'] for req in consolidated_pppc],
-                    'non_manageable_warnings': non_manageable_permissions
-                })
-                logger.info(f"Generated consolidated PPPC profile for {len(set(req['app_name'] for req in consolidated_pppc))} applications")
-            except Exception as e:
-                logger.error(f"Error generating consolidated PPPC profile: {e}")
+        if not consolidated_pppc:
+            if has_warnings:
+                self._attach_or_print_non_manageable_warnings(generated_profiles, non_manageable_permissions)
+            return
 
-    def _generate_screen_recording_profile(self, consolidated_screen_recording: List[Dict], generated_profiles: List[Dict]):
+        services: dict[str, list[dict[str, Any]]] = {}
+        for req in consolidated_pppc:
+            services.setdefault(req['service'], []).append(req)
+
+        first = True
+        for service_key, reqs in services.items():
+            entry = self._create_pppc_service_entry(service_key, reqs)
+            if entry is None:
+                continue
+            if first:
+                first = False
+                if has_warnings:
+                    entry['non_manageable_warnings'] = dict(non_manageable_permissions)
+            generated_profiles.append(entry)
+
+        if first and has_warnings:
+            self._attach_or_print_non_manageable_warnings(generated_profiles, non_manageable_permissions)
+
+    def _create_pppc_service_entry(
+        self, service_key: str, reqs: list[dict[str, Any]]
+    ) -> dict[str, Any] | None:
+        """Build a PPPC profile entry dict for one service key, or None if unknown."""
+        display_name_prefix = ProfileTemplates.PPPC_SERVICE_MAP.get(service_key)
+        if not display_name_prefix:
+            logger.warning(f"No service map entry for TCC service '{service_key}' — skipping")
+            return None
+        authz_label = 'Deny' if all(not r.get('allowed', True) for r in reqs) else 'Allow'
+        try:
+            if self.munki_item_name:
+                clean_name = (
+                    self.munki_item_name.replace('.app', '')
+                    .replace(' ', '_').replace('/', '_').replace('\\', '_')
+                )
+                display_name = f"{display_name_prefix} - {authz_label} {clean_name}"
+                filename = f"{display_name_prefix} - {authz_label} {clean_name}.mobileconfig"
+            else:
+                display_name = f"{display_name_prefix} - {authz_label} Application"
+                filename = f"{display_name_prefix} - {authz_label} Application.mobileconfig"
+            profile = ProfileTemplates.create_per_service_pppc_profile(service_key, reqs, display_name)
+            entry: dict[str, Any] = {
+                'type': service_key,
+                'filename': filename,
+                'profile': profile,
+                'apps': list({req['app_name'] for req in reqs}),
+            }
+            app_count = len({req['app_name'] for req in reqs})
+            logger.info(f"Generated {authz_label} PPPC profile '{filename}' for {app_count} application(s)")
+            return entry
+        except Exception:
+            logger.exception(f"Error generating PPPC profile for service '{service_key}'")
+            return None
+
+    @staticmethod
+    def _attach_or_print_non_manageable_warnings(
+        generated_profiles: list[dict[str, Any]], non_manageable_permissions: dict[str, Any]
+    ) -> None:
+        """Attach warning data to an existing profile, or print if no profiles exist."""
+        if generated_profiles:
+            generated_profiles[0].setdefault('non_manageable_warnings', dict(non_manageable_permissions))
+        else:
+            logger.warning(
+                "Non-manageable PPPC permissions detected but no profiles to attach warnings to: %s",
+                non_manageable_permissions
+            )
+            for app in non_manageable_permissions.get('location', []):
+                print(f"\n⚠️  Location access detected for {app} — cannot be managed via MDM profiles.")
+            for app in non_manageable_permissions.get('apple_events_receiver_unknown', []):
+                print(
+                    f"\n⚠️  Apple Events without known receiver detected for {app}"
+                    " — cannot determine target app."
+                )
+
+    def _generate_screen_recording_profile(
+        self, consolidated_screen_recording: list[dict[str, Any]], generated_profiles: list[dict[str, Any]]
+    ) -> None:
         """Generate consolidated Screen Recording profile."""
         if consolidated_screen_recording:
             try:
                 # Use munki item name if available, otherwise use generic name
                 if self.munki_item_name:
-                    clean_name = self.munki_item_name.replace('.app', '').replace(' ', '_').replace('/', '_').replace('\\', '_')
+                    clean_name = (
+                        self.munki_item_name.replace('.app', '')
+                        .replace(' ', '_').replace('/', '_').replace('\\', '_')
+                    )
                     display_name = f"Screen Recording - Allow {clean_name}"
                     filename = f"Screen Recording - Allow {clean_name}.mobileconfig"
                 else:
-                    display_name = None  # Let template generate default name
+                    # Let template generate default name
+                    display_name = None
                     filename = "Screen Recording - Consolidated Applications.mobileconfig"
 
-                profile = self.templates.create_consolidated_screen_recording_profile(consolidated_screen_recording, display_name)
+                profile = self.templates.create_consolidated_screen_recording_profile(
+                    consolidated_screen_recording, display_name
+                )
                 generated_profiles.append({
                     'type': 'Screen Recording',
                     'filename': filename,
                     'profile': profile,
                     'apps': [req['app_name'] for req in consolidated_screen_recording]
                 })
-                logger.info(f"Generated consolidated Screen Recording profile for {len(consolidated_screen_recording)} applications")
-            except Exception as e:
-                logger.error(f"Error generating consolidated Screen Recording profile: {e}")
+                logger.info(
+                    "Generated consolidated Screen Recording profile for"
+                    f" {len(consolidated_screen_recording)} applications"
+                )
+            except Exception:
+                logger.exception("Error generating consolidated Screen Recording profile")
 
-    def _generate_notifications_profile(self, consolidated_notifications: List[Dict], generated_profiles: List[Dict]):
+    def _generate_notifications_profile(
+        self, consolidated_notifications: list[dict[str, Any]], generated_profiles: list[dict[str, Any]]
+    ) -> None:
         """Generate consolidated Notifications profile."""
         if consolidated_notifications:
             try:
                 # Use munki item name if available, otherwise use generic name
                 if self.munki_item_name:
-                    clean_name = self.munki_item_name.replace('.app', '').replace(' ', '_').replace('/', '_').replace('\\', '_')
+                    clean_name = (
+                        self.munki_item_name.replace('.app', '')
+                        .replace(' ', '_').replace('/', '_').replace('\\', '_')
+                    )
                     display_name = f"Notifications - Allow {clean_name}"
                     filename = f"Notifications - Allow {clean_name}.mobileconfig"
                 else:
-                    display_name = None  # Let template generate default name
+                    # Let template generate default name
+                    display_name = None
                     filename = "Notifications - Consolidated Applications.mobileconfig"
 
-                profile = self.templates.create_consolidated_notifications_profile(consolidated_notifications, display_name)
+                profile = self.templates.create_consolidated_notifications_profile(
+                    consolidated_notifications, display_name
+                )
                 generated_profiles.append({
                     'type': 'Notifications',
                     'filename': filename,
                     'profile': profile,
                     'apps': [req['app_name'] for req in consolidated_notifications]
                 })
-                logger.info(f"Generated consolidated Notifications profile for {len(consolidated_notifications)} applications")
-            except Exception as e:
-                logger.error(f"Error generating consolidated Notifications profile: {e}")
+                logger.info(
+                    f"Generated consolidated Notifications profile for {len(consolidated_notifications)} applications"
+                )
+            except Exception:
+                logger.exception("Error generating consolidated Notifications profile")
 
-    def _generate_login_items_profile(self, consolidated_login_items: List[Dict], generated_profiles: List[Dict]):
+    def _generate_login_items_profile(
+        self, consolidated_login_items: list[dict[str, Any]], generated_profiles: list[dict[str, Any]]
+    ) -> None:
         """Generate consolidated Managed Login Items profile."""
         if consolidated_login_items:
             try:
@@ -352,168 +418,192 @@ class ProfileGenerator:
 
                 # Use munki item name if available, otherwise use generic name
                 if self.munki_item_name:
-                    clean_name = self.munki_item_name.replace('.app', '').replace(' ', '_').replace('/', '_').replace('\\', '_')
+                    clean_name = (
+                        self.munki_item_name.replace('.app', '')
+                        .replace(' ', '_').replace('/', '_').replace('\\', '_')
+                    )
                     display_name = f"{self.MANAGED_LOGIN_ITEMS} - Allow {clean_name}"
                     filename = f"{self.MANAGED_LOGIN_ITEMS} - Allow {clean_name}.mobileconfig"
                 else:
-                    display_name = None  # Let template generate default name
+                    # Let template generate default name
+                    display_name = None
                     filename = f"{self.MANAGED_LOGIN_ITEMS} - Consolidated Applications.mobileconfig"
 
-                profile = self.templates.create_consolidated_managed_login_items_profile(login_items_requirements, display_name)
+                profile = self.templates.create_consolidated_managed_login_items_profile(
+                    login_items_requirements, display_name
+                )
                 generated_profiles.append({
                     'type': self.MANAGED_LOGIN_ITEMS,
                     'filename': filename,
                     'profile': profile,
                     'apps': [req['app_name'] for req in login_items_requirements]
                 })
-                logger.info(f"Generated consolidated {self.MANAGED_LOGIN_ITEMS} profile for {len(set(req['app_name'] for req in login_items_requirements))} applications")
-            except Exception as e:
-                logger.error(f"Error generating consolidated {self.MANAGED_LOGIN_ITEMS} profile: {e}")
+                login_app_count = len({req['app_name'] for req in login_items_requirements})
+                logger.info(
+                    f"Generated consolidated {self.MANAGED_LOGIN_ITEMS} profile for {login_app_count} applications"
+                )
+            except Exception:
+                logger.exception(f"Error generating consolidated {self.MANAGED_LOGIN_ITEMS} profile")
 
-    def _generate_system_extensions_profile(self, consolidated_system_extensions: List[Dict], generated_profiles: List[Dict]):
+    def _generate_system_extensions_profile(
+        self, consolidated_system_extensions: list[dict[str, Any]], generated_profiles: list[dict[str, Any]]
+    ) -> None:
         """Generate consolidated System Extensions profile."""
         if consolidated_system_extensions:
             try:
                 # Use munki item name if available, otherwise use generic name
                 if self.munki_item_name:
-                    clean_name = self.munki_item_name.replace('.app', '').replace(' ', '_').replace('/', '_').replace('\\', '_')
+                    clean_name = (
+                        self.munki_item_name.replace('.app', '')
+                        .replace(' ', '_').replace('/', '_').replace('\\', '_')
+                    )
                     display_name = f"System Extension - Allow {clean_name}"
                     filename = f"System Extension - Allow {clean_name}.mobileconfig"
                 else:
-                    display_name = None  # Let template generate default name
+                    # Let template generate default name
+                    display_name = None
                     filename = "System Extension - Consolidated Applications.mobileconfig"
 
-                profile = self.templates.create_consolidated_system_extension_profile(consolidated_system_extensions, display_name)
+                profile = self.templates.create_consolidated_system_extension_profile(
+                    consolidated_system_extensions, display_name
+                )
                 generated_profiles.append({
                     'type': 'System Extensions',
                     'filename': filename,
                     'profile': profile,
                     'apps': [req['app_name'] for req in consolidated_system_extensions]
                 })
-                logger.info(f"Generated consolidated System Extension profile for {len(set(req['app_name'] for req in consolidated_system_extensions))} applications")
-            except Exception as e:
-                logger.error(f"Error generating consolidated System Extension profile: {e}")
+                sysext_app_count = len({req['app_name'] for req in consolidated_system_extensions})
+                logger.info(
+                    f"Generated consolidated System Extension profile for {sysext_app_count} applications"
+                )
+            except Exception:
+                logger.exception("Error generating consolidated System Extension profile")
 
-    def _generate_kernel_extensions_profile(self, consolidated_kernel_extensions: List[Dict], generated_profiles: List[Dict]):
+    def _generate_kernel_extensions_profile(
+        self, consolidated_kernel_extensions: list[dict[str, Any]], generated_profiles: list[dict[str, Any]]
+    ) -> None:
         """Generate consolidated Kernel Extensions profile."""
         if consolidated_kernel_extensions:
             try:
                 # Use munki item name if available, otherwise use generic name
                 if self.munki_item_name:
-                    clean_name = self.munki_item_name.replace('.app', '').replace(' ', '_').replace('/', '_').replace('\\', '_')
+                    clean_name = (
+                        self.munki_item_name.replace('.app', '')
+                        .replace(' ', '_').replace('/', '_').replace('\\', '_')
+                    )
                     display_name = f"Kernel Extension - {clean_name}"
                     filename = f"Kernel Extension - {clean_name}.mobileconfig"
                 else:
-                    display_name = None  # Let template generate default name
+                    # Let template generate default name
+                    display_name = None
                     filename = "Kernel Extension - Consolidated Applications.mobileconfig"
 
-                profile = self.templates.create_consolidated_kernel_extension_profile(consolidated_kernel_extensions, display_name)
+                profile = self.templates.create_consolidated_kernel_extension_profile(
+                    consolidated_kernel_extensions, display_name
+                )
                 generated_profiles.append({
                     'type': 'Kernel Extensions',
                     'filename': filename,
                     'profile': profile,
                     'apps': [req['app_name'] for req in consolidated_kernel_extensions]
                 })
-                logger.info(f"Generated consolidated Kernel Extension profile for {len(set(req['app_name'] for req in consolidated_kernel_extensions))} applications")
-            except Exception as e:
-                logger.error(f"Error generating consolidated Kernel Extension profile: {e}")
+                kext_app_count = len({req['app_name'] for req in consolidated_kernel_extensions})
+                logger.info(
+                    f"Generated consolidated Kernel Extension profile for {kext_app_count} applications"
+                )
+            except Exception:
+                logger.exception("Error generating consolidated Kernel Extension profile")
 
-    def _generate_content_filter_profile(self, consolidated_content_filter: List[Dict], generated_profiles: List[Dict]):
+    def _generate_content_filter_profile(
+        self, consolidated_content_filter: list[dict[str, Any]], generated_profiles: list[dict[str, Any]]
+    ) -> None:
         """Generate consolidated Content Filter profile."""
         if consolidated_content_filter:
             try:
                 # Use munki item name if available, otherwise use generic name
                 if self.munki_item_name:
-                    clean_name = self.munki_item_name.replace('.app', '').replace(' ', '_').replace('/', '_').replace('\\', '_')
+                    clean_name = (
+                        self.munki_item_name.replace('.app', '')
+                        .replace(' ', '_').replace('/', '_').replace('\\', '_')
+                    )
                     display_name = f"Content Filter - {clean_name}"
                     filename = f"Content Filter - {clean_name}.mobileconfig"
                 else:
-                    display_name = None  # Let template generate default name
+                    # Let template generate default name
+                    display_name = None
                     filename = "Content Filter - Consolidated Applications.mobileconfig"
 
-                profile = self.templates.create_consolidated_content_filter_profile(consolidated_content_filter, display_name)
+                profile = self.templates.create_consolidated_content_filter_profile(
+                    consolidated_content_filter, display_name
+                )
                 generated_profiles.append({
                     'type': 'Content Filter',
                     'filename': filename,
                     'profile': profile,
                     'apps': [req['app_name'] for req in consolidated_content_filter]
                 })
-                logger.info(f"Generated consolidated Content Filter profile for {len(consolidated_content_filter)} applications")
-            except Exception as e:
-                logger.error(f"Error generating consolidated Content Filter profile: {e}")
+                logger.info(
+                    f"Generated consolidated Content Filter profile for {len(consolidated_content_filter)} applications"
+                )
+            except Exception:
+                logger.exception("Error generating consolidated Content Filter profile")
 
-    def _generate_profiles_for_app(self, app_name: str, analysis: Dict, required_profiles: Dict) -> List[Dict]:
-        """Generate all required profiles for a specific application."""
-        generated = []
-        bundle_id = analysis.get('code_signing', {}).get('bundle_id', '')
-        team_id = analysis.get('code_signing', {}).get('team_id', '')
+    def _generate_file_provider_auto_enablement_profile(
+        self, consolidated_file_provider: list[dict[str, Any]], generated_profiles: list[dict[str, Any]]
+    ) -> None:
+        """Generate a single consolidated File Provider Auto-Enablement profile."""
+        if not consolidated_file_provider:
+            return
 
-        # Generate each profile type using dedicated helper methods
-        profile = self._generate_pppc_profile_for_app(app_name, bundle_id, team_id, required_profiles.get('pppc'))
-        if profile:
-            generated.append(profile)
+        # Collect all valid domain entries and deduplicate
+        domain_entries = []
+        app_names = []
+        seen_entries = set()
+        for req in consolidated_file_provider:
+            app_name = req['app_name']
+            bundle_id = req['bundle_id']
+            team_id = req['team_id']
+            if not bundle_id or not team_id:
+                logger.warning(f"Skipping File Provider Auto-Enablement for {app_name}: missing bundle_id or team_id")
+                continue
+            entry = f"{bundle_id} ({team_id})"
+            if entry not in seen_entries:
+                domain_entries.append(entry)
+                app_names.append(app_name)
+                seen_entries.add(entry)
 
-        profile = self._generate_notifications_profile_for_app(app_name, bundle_id, team_id, required_profiles.get('notifications'))
-        if profile:
-            generated.append(profile)
-
-        profile = self._generate_system_extension_profile_for_app(app_name, bundle_id, team_id, required_profiles.get('system_extensions'))
-        if profile:
-            generated.append(profile)
-
-        profile = self._generate_kernel_extension_profile_for_app(app_name, bundle_id, team_id, required_profiles.get('kernel_extensions'))
-        if profile:
-            generated.append(profile)
-
-        profile = self._generate_screen_recording_profile_for_app(app_name, bundle_id, team_id, required_profiles.get('screen_recording'))
-        if profile:
-            generated.append(profile)
-
-        profile = self._generate_content_filter_profile_for_app(app_name, bundle_id, team_id, required_profiles.get('content_filter'))
-        if profile:
-            generated.append(profile)
-
-        profile = self._generate_login_items_profile_for_app(app_name, bundle_id, team_id, required_profiles.get('managed_login_items'))
-        if profile:
-            generated.append(profile)
-
-        return generated
-
-    def _generate_pppc_profile_for_app(self, app_name: str, bundle_id: str, team_id: str, pppc_requirements) -> Optional[Dict]:
-        """Generate PPPC profile for a specific application."""
-        if not pppc_requirements:
-            return None
+        if not domain_entries:
+            return
 
         try:
-            # Format requirements for consolidated method
-            pppc_data = []
-            for req in pppc_requirements:
-                pppc_data.append({
-                    'app_name': app_name,
-                    'service': req['service'],
-                    'bundle_id': bundle_id,
-                    'team_id': team_id,
-                    'ae_receiver_bundle_id': req.get('ae_receiver_bundle_id'),
-                    'ae_receiver_team_id': req.get('ae_receiver_team_id')
-                })
+            if self.munki_item_name:
+                clean_name = (
+                        self.munki_item_name.replace('.app', '')
+                        .replace(' ', '_').replace('/', '_').replace('\\', '_')
+                    )
+                filename = f"File Provider Auto-Enablement - Allow {clean_name}.mobileconfig"
+            else:
+                filename = f"File Provider Auto-Enablement - Allow {app_names[0]}.mobileconfig"
 
-            profile = self.templates.create_consolidated_pppc_profile(
-                pppc_data,
-                f"PPPC - Allow {app_name}"
+            profile = ProfileTemplates.create_consolidated_file_provider_auto_enablement_profile(
+                app_names, domain_entries
             )
-            filename = f"PPPC - Allow {app_name}.mobileconfig"
-            logger.info(f"Generated PPPC profile for {app_name}")
-            return {
-                'type': 'PPPC',
+            generated_profiles.append({
+                'type': 'File Provider Auto-Enablement',
                 'filename': filename,
                 'profile': profile,
-                'app_name': app_name
-            }
-        except Exception as e:
-            logger.error(f"Error generating PPPC profile for {app_name}: {e}")
-            return None
+                'apps': app_names,
+            })
+            logger.info(
+                f"Generated consolidated File Provider Auto-Enablement profile for {len(app_names)} application(s)"
+            )
+        except Exception:
+            logger.exception("Error generating consolidated File Provider Auto-Enablement profile")
 
-    def _generate_notifications_profile_for_app(self, app_name: str, bundle_id: str, team_id: str, notifications_requirements) -> Optional[Dict]:
+    def _generate_notifications_profile_for_app(
+        self, app_name: str, bundle_id: str, team_id: str, notifications_requirements: list[dict[str, Any]] | None
+    ) -> dict[str, Any] | None:
         """Generate Notifications profile for a specific application."""
         if not notifications_requirements or not bundle_id:
             return None
@@ -537,11 +627,13 @@ class ProfileGenerator:
                 'profile': profile,
                 'app_name': app_name
             }
-        except Exception as e:
-            logger.error(f"Error generating Notifications profile for {app_name}: {e}")
+        except Exception:
+            logger.exception(f"Error generating Notifications profile for {app_name}")
             return None
 
-    def _generate_system_extension_profile_for_app(self, app_name: str, bundle_id: str, team_id: str, system_extensions_requirements) -> Optional[Dict]:
+    def _generate_system_extension_profile_for_app(
+        self, app_name: str, bundle_id: str, team_id: str, system_extensions_requirements: list[dict[str, Any]] | None
+    ) -> dict[str, Any] | None:
         """Generate System Extension profile for a specific application."""
         if not system_extensions_requirements or not team_id:
             return None
@@ -568,11 +660,13 @@ class ProfileGenerator:
                     'profile': profile,
                     'app_name': app_name
                 }
-        except Exception as e:
-            logger.error(f"Error generating System Extension profile for {app_name}: {e}")
+        except Exception:
+            logger.exception(f"Error generating System Extension profile for {app_name}")
         return None
 
-    def _generate_kernel_extension_profile_for_app(self, app_name: str, bundle_id: str, team_id: str, kernel_extensions_requirements) -> Optional[Dict]:
+    def _generate_kernel_extension_profile_for_app(
+        self, app_name: str, bundle_id: str, team_id: str, kernel_extensions_requirements: list[dict[str, Any]] | None
+    ) -> dict[str, Any] | None:
         """Generate Kernel Extension profile for a specific application."""
         if not kernel_extensions_requirements or not team_id:
             return None
@@ -599,11 +693,14 @@ class ProfileGenerator:
                     'profile': profile,
                     'app_name': app_name
                 }
-        except Exception as e:
-            logger.error(f"Error generating Kernel Extension profile for {app_name}: {e}")
+        except Exception:
+            logger.exception(f"Error generating Kernel Extension profile for {app_name}")
         return None
 
-    def _generate_screen_recording_profile_for_app(self, app_name: str, bundle_id: str, team_id: str, screen_recording_requirements) -> Optional[Dict]:
+    def _generate_screen_recording_profile_for_app(
+        self, app_name: str, bundle_id: str, team_id: str,
+        screen_recording_requirements: list[dict[str, Any]] | None, designated_requirement: str = ''
+    ) -> dict[str, Any] | None:
         """Generate Screen Recording profile for a specific application."""
         if not screen_recording_requirements or not bundle_id:
             return None
@@ -612,7 +709,8 @@ class ProfileGenerator:
             screen_recording_data = [{
                 'app_name': app_name,
                 'bundle_id': bundle_id,
-                'team_id': team_id
+                'team_id': team_id,
+                'designated_requirement': designated_requirement
             }]
 
             profile = self.templates.create_consolidated_screen_recording_profile(
@@ -627,11 +725,14 @@ class ProfileGenerator:
                 'profile': profile,
                 'app_name': app_name
             }
-        except Exception as e:
-            logger.error(f"Error generating Screen Recording profile for {app_name}: {e}")
+        except Exception:
+            logger.exception(f"Error generating Screen Recording profile for {app_name}")
             return None
 
-    def _generate_content_filter_profile_for_app(self, app_name: str, bundle_id: str, team_id: str, content_filter_requirements) -> Optional[Dict]:
+    def _generate_content_filter_profile_for_app(
+        self, app_name: str, bundle_id: str, team_id: str,
+        content_filter_requirements: list[dict[str, Any]] | None, designated_requirement: str = ''
+    ) -> dict[str, Any] | None:
         """Generate Content Filter profile for a specific application."""
         if not content_filter_requirements or not bundle_id or not team_id:
             return None
@@ -640,7 +741,8 @@ class ProfileGenerator:
             content_filter_data = [{
                 'app_name': app_name,
                 'bundle_id': bundle_id,
-                'team_id': team_id
+                'team_id': team_id,
+                'designated_requirement': designated_requirement
             }]
 
             profile = self.templates.create_consolidated_content_filter_profile(
@@ -655,11 +757,13 @@ class ProfileGenerator:
                 'profile': profile,
                 'app_name': app_name
             }
-        except Exception as e:
-            logger.error(f"Error generating Content Filter profile for {app_name}: {e}")
+        except Exception:
+            logger.exception(f"Error generating Content Filter profile for {app_name}")
             return None
 
-    def _generate_login_items_profile_for_app(self, app_name: str, bundle_id: str, team_id: str, login_items_requirements) -> Optional[Dict]:
+    def _generate_login_items_profile_for_app(
+        self, app_name: str, bundle_id: str, team_id: str, login_items_requirements: list[dict[str, Any]] | None
+    ) -> dict[str, Any] | None:
         """Generate Managed Login Items profile for a specific application."""
         if not login_items_requirements:
             return None
@@ -686,11 +790,11 @@ class ProfileGenerator:
                 'profile': profile,
                 'app_name': app_name
             }
-        except Exception as e:
-            logger.error(f"Error generating {self.MANAGED_LOGIN_ITEMS} profile for {app_name}: {e}")
+        except Exception:
+            logger.exception(f"Error generating {self.MANAGED_LOGIN_ITEMS} profile for {app_name}")
             return None
 
-    def merge_managed_login_items_profiles(self, profiles: List[Dict]) -> List[Dict]:
+    def merge_managed_login_items_profiles(self, profiles: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """
         Merge duplicate Managed Login Items profiles into a single profile.
         If multiple profiles exist for the same app/munki item, merge their rules
@@ -727,38 +831,46 @@ class ProfileGenerator:
         # Return other profiles plus the merged one
         return other_profiles + [merged_profile_dict]
 
-    def _collect_unique_login_item_rules(self, login_items_profiles: List[Dict]) -> List[Dict]:
+    def _collect_unique_login_item_rules(self, login_items_profiles: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Collect all unique rules from login items profiles."""
         all_rules = []
-        seen_rule_keys = set()  # Track unique rules by (RuleType, RuleValue, TeamIdentifier)
+        # Track unique rules by (RuleType, RuleValue, TeamIdentifier)
+        seen_rule_keys = set()
 
         for profile_dict in login_items_profiles:
-            profile = profile_dict.get('profile', {})
-            payload_content = profile.get('PayloadContent', [])
+            for rule in self._service_management_rules(profile_dict):
+                rule_key = (
+                    rule.get('RuleType', ''),
+                    rule.get('RuleValue', ''),
+                    rule.get('TeamIdentifier', '')
+                )
 
-            for payload in payload_content:
-                if payload.get('PayloadType') == self.SERVICE_MANAGEMENT_PAYLOAD_TYPE:
-                    rules = payload.get('Rules', [])
-
-                    for rule in rules:
-                        rule_key = (
-                            rule.get('RuleType', ''),
-                            rule.get('RuleValue', ''),
-                            rule.get('TeamIdentifier', '')
-                        )
-
-                        # Only add if we haven't seen this exact rule before
-                        if rule_key not in seen_rule_keys:
-                            all_rules.append(rule)
-                            seen_rule_keys.add(rule_key)
+                # Only add if we haven't seen this exact rule before
+                if rule_key not in seen_rule_keys:
+                    all_rules.append(rule)
+                    seen_rule_keys.add(rule_key)
 
         return all_rules
 
-    def _create_merged_login_items_profile(self, all_rules: List[Dict], login_items_profiles: List[Dict]) -> Dict:
+    def _service_management_rules(self, profile_dict: dict[str, Any]) -> list[dict[str, Any]]:
+        """Return the rules of every service management payload in the profile."""
+        profile = profile_dict.get('profile', {})
+        rules = []
+        for payload in profile.get('PayloadContent', []):
+            if payload.get('PayloadType') == self.SERVICE_MANAGEMENT_PAYLOAD_TYPE:
+                rules.extend(payload.get('Rules', []))
+        return rules
+
+    def _create_merged_login_items_profile(
+        self, all_rules: list[dict[str, Any]], login_items_profiles: list[dict[str, Any]]
+    ) -> dict[str, Any]:
         """Create a merged login items profile from collected rules."""
         # Use munki item name for the merged profile
         if self.munki_item_name:
-            clean_name = self.munki_item_name.replace('.app', '').replace(' ', '_').replace('/', '_').replace('\\', '_')
+            clean_name = (
+                        self.munki_item_name.replace('.app', '')
+                        .replace(' ', '_').replace('/', '_').replace('\\', '_')
+                    )
             display_name = f"{self.MANAGED_LOGIN_ITEMS} - Allow {clean_name}"
             filename = f"{self.MANAGED_LOGIN_ITEMS} - Allow {clean_name}.mobileconfig"
         else:
@@ -794,12 +906,14 @@ class ProfileGenerator:
             'source_count': len(login_items_profiles)
         }
 
-    def save_profiles(self, profiles: List[Dict] = None) -> List[str]:
+    def save_profiles(self, profiles: list[dict[str, Any]] = None, generate_resources: bool = True) -> list[str]:
         """
         Save generated profiles to disk in a folder named after the Munki item.
 
         Args:
             profiles: Optional list of profiles to save. Uses self.generated_profiles if None.
+            generate_resources: Whether to generate the Extension Attribute script alongside
+                the profiles. Set to False when saving individual manual profiles.
 
         Returns:
             List of saved file paths
@@ -810,6 +924,11 @@ class ProfileGenerator:
         # Merge duplicate Managed Login Items profiles before saving
         profiles = self.merge_managed_login_items_profiles(profiles)
 
+        # Validate all profiles before writing — warnings logged but never block saving
+        warning_count = validate_profiles(profiles)
+        if warning_count:
+            logger.warning("Profile validation found %d issue(s) — check logs above", warning_count)
+
         # Create the output directory
         output_path = self._create_output_directory()
 
@@ -818,8 +937,9 @@ class ProfileGenerator:
         # Save individual profile files
         saved_files = self._save_profile_files(output_path, profiles)
 
-        # Generate AutoPkg resources (EA script)
-        saved_files = self._generate_autopkg_resources(output_path, saved_files)
+        # Generate resources (EA script)
+        if generate_resources:
+            saved_files = self._generate_resources(output_path, saved_files)
 
         return saved_files
 
@@ -850,7 +970,8 @@ class ProfileGenerator:
 
         return output_path
 
-    def _save_profile_files(self, output_path: Path, profiles: List[Dict]) -> List[str]:
+    @staticmethod
+    def _save_profile_files(output_path: Path, profiles: list[dict[str, Any]]) -> list[str]:
         """
         Save individual profile files to disk.
 
@@ -882,14 +1003,14 @@ class ProfileGenerator:
                 saved_files.append(str(file_path))
                 logger.info(f"Saved profile: {file_path}")
 
-            except Exception as e:
-                logger.error(f"Error saving profile {profile_info.get('filename', 'unknown')}: {e}")
+            except Exception:
+                logger.exception(f"Error saving profile {profile_info.get('filename', 'unknown')}")
 
         return saved_files
 
-    def _generate_autopkg_resources(self, output_path: Path, saved_files: List[str]) -> List[str]:
+    def _generate_resources(self, output_path: Path, saved_files: list[str]) -> list[str]:
         """
-        Generate AutoPkg resources (EA script) if enabled.
+        Generate resources (EA script) if enabled.
 
         Args:
             output_path: Directory to save resources to
@@ -906,12 +1027,12 @@ class ProfileGenerator:
                     saved_files.append(ea_script_path)
 
             except Exception as e:
-                logger.error(f"Error generating EA script: {e}")
+                logger.exception("Error generating EA script")
                 print(f"⚠️  Warning: Could not generate EA script: {e}")
 
         return saved_files
 
-    def _generate_ea_script(self, output_path: Path) -> Optional[str]:
+    def _generate_ea_script(self, output_path: Path) -> str | None:
         """
         Generate Extension Attribute script if enabled and catalog item exists.
 
@@ -941,7 +1062,7 @@ class ProfileGenerator:
 
         return None
 
-    def generate_profile_summary(self, profiles: List[Dict] = None) -> str:
+    def generate_profile_summary(self, profiles: list[dict[str, Any]] = None) -> str:
         """
         Generate a markdown summary of generated profiles.
 
@@ -973,7 +1094,8 @@ class ProfileGenerator:
                 filename = profile['filename']
                 summary.append(f"- **{profile_type}**: `{filename}`")
 
-            summary.append("")  # Empty line between apps
+            # Empty line between apps
+            summary.append("")
 
         # Add profile type summary
         type_counts = self._count_profile_types(profiles)
@@ -986,7 +1108,8 @@ class ProfileGenerator:
 
         return "\n".join(summary)
 
-    def _group_profiles_by_app(self, profiles: List[Dict]) -> Dict[str, List[Dict]]:
+    @staticmethod
+    def _group_profiles_by_app(profiles: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
         """Group profiles by application name."""
         by_app = {}
         for profile in profiles:
@@ -1004,7 +1127,8 @@ class ProfileGenerator:
                 by_app[consolidated_name].append(profile)
         return by_app
 
-    def _count_profile_types(self, profiles: List[Dict]) -> Dict[str, int]:
+    @staticmethod
+    def _count_profile_types(profiles: list[dict[str, Any]]) -> dict[str, int]:
         """Count profiles by type."""
         type_counts = {}
         for profile in profiles:
@@ -1012,7 +1136,7 @@ class ProfileGenerator:
             type_counts[profile_type] = type_counts.get(profile_type, 0) + 1
         return type_counts
 
-    def get_profile_statistics(self, profiles: List[Dict] = None) -> Dict[str, Any]:
+    def get_profile_statistics(self, profiles: list[dict[str, Any]] = None) -> dict[str, Any]:
         """
         Get statistics about generated profiles.
 
@@ -1059,7 +1183,8 @@ class ProfileGenerator:
 
         return stats
 
-    def _determine_rule_type_from_item(self, item_type: str) -> str:
+    @staticmethod
+    def _determine_rule_type_from_item(item_type: str) -> str:
         """
         Determine the appropriate RuleType for a Managed Login Items profile rule.
 
@@ -1070,23 +1195,14 @@ class ProfileGenerator:
             "BundleIdentifier" for apps, "Label" for launch agents/daemons
         """
         item_type_lower = item_type.lower()
+        is_btm_app = 'app' in item_type_lower and '0x2' in item_type_lower
+        is_label_type = not is_btm_app and (
+            'agent' in item_type_lower or 'daemon' in item_type_lower
+            or any(x in item_type_lower for x in ['launchagent', 'launchdaemon', 'userlaunchagent'])
+        )
+        return 'Label' if is_label_type else 'BundleIdentifier'
 
-        # BTM types
-        if 'app' in item_type_lower and '0x2' in item_type_lower:
-            # BTM app type (0x2) → use BundleIdentifier
-            return 'BundleIdentifier'
-        elif 'agent' in item_type_lower or 'daemon' in item_type_lower:
-            # BTM legacy agent (0x10008) or launch agents/daemons → use Label
-            return 'Label'
-
-        # Launch item types from system comparison
-        if any(x in item_type_lower for x in ['launchagent', 'launchdaemon', 'userlaunchagent']):
-            return 'Label'
-
-        # Default to BundleIdentifier for unknown types
-        return 'BundleIdentifier'
-
-    def _extract_login_items_from_profile(self, profile_dict: Dict) -> List[Dict]:
+    def _extract_login_items_from_profile(self, profile_dict: dict[str, Any]) -> list[dict[str, Any]]:
         """
         Extract login items from an existing Managed Login Items profile.
 
@@ -1104,40 +1220,56 @@ class ProfileGenerator:
 
             # Find the service management payload
             for payload in payload_content:
-                if payload.get('PayloadType') == self.SERVICE_MANAGEMENT_PAYLOAD_TYPE:
-                    rules = payload.get('Rules', [])
+                if payload.get('PayloadType') != self.SERVICE_MANAGEMENT_PAYLOAD_TYPE:
+                    continue
 
-                    for rule in rules:
-                        rule_type = rule.get('RuleType', 'BundleIdentifier')
-                        rule_value = rule.get('RuleValue', '')
-                        team_id = rule.get('TeamIdentifier', '')
+                for rule in payload.get('Rules', []):
+                    item = self._login_item_from_rule(rule)
+                    if item:
+                        extracted_items.append(item)
+                        logger.debug(
+                            f"Extracted existing item: {item['bundle_id']} "
+                            f"(team: {item['team_id']}, rule: {item['rule_type']})"
+                        )
 
-                        if rule_value and team_id:
-                            # Convert back to the format expected by profile generation
-                            item = {
-                                'bundle_id': rule_value,
-                                'team_id': team_id,
-                                'rule_type': rule_type,
-                                'identifier': rule_value,
-                                'type': 'existing_profile_item',
-                                'detection_reason': 'Preserved from initial app scan',
-                                'entitlement': 'preserved-from-scan'
-                            }
-                            extracted_items.append(item)
-                            logger.debug(f"Extracted existing item: {rule_value} (team: {team_id}, rule: {rule_type})")
-
-                    break  # Found the service management payload, no need to continue
+                # Found the service management payload, no need to continue
+                break
 
             logger.info(f"Extracted {len(extracted_items)} items from existing profile")
 
-        except Exception as e:
-            logger.error(f"Error extracting login items from profile: {e}")
+        except Exception:
+            logger.exception("Error extracting login items from profile")
 
         return extracted_items
 
-    def generate_enhanced_login_items_profile_from_system_data(self, app_name: str, bundle_id: str, team_id: str,
-                                                               btm_data: str = None, initial_launch_items: set = None,
-                                                               current_launch_items: set = None) -> Optional[Dict]:
+    @staticmethod
+    def _login_item_from_rule(rule: dict[str, Any]) -> dict[str, Any] | None:
+        """Convert a service management rule back to the format expected by profile generation.
+
+        Returns None when the rule has no value or no team identifier.
+        """
+        rule_type = rule.get('RuleType', 'BundleIdentifier')
+        rule_value = rule.get('RuleValue', '')
+        team_id = rule.get('TeamIdentifier', '')
+
+        if not (rule_value and team_id):
+            return None
+
+        return {
+            'bundle_id': rule_value,
+            'team_id': team_id,
+            'rule_type': rule_type,
+            'identifier': rule_value,
+            'type': 'existing_profile_item',
+            'detection_reason': 'Preserved from initial app scan',
+            'entitlement': 'preserved-from-scan'
+        }
+
+    def generate_enhanced_login_items_profile_from_system_data(
+        self, app_name: str, bundle_id: str, team_id: str,
+        btm_data: str = None, initial_launch_items: set[str] = None,
+        current_launch_items: set[str] = None
+    ) -> dict[str, Any] | None:
         """
         Generate an enhanced Managed Login Items profile using existing system data.
         This leverages data already captured by the main testing workflow instead of duplicating capture logic.
@@ -1215,12 +1347,16 @@ class ProfileGenerator:
 
             item_dict = {
                 'bundle_id': item.get('bundle_id', ''),
-                'team_id': item_team_id,  # Use fallback team_id
+                # Use fallback team_id
+                'team_id': item_team_id,
                 'btm_identifier': item.get('btm_identifier', ''),
                 'identifier': item.get('identifier', ''),
                 'type': item_type,
-                'rule_type': rule_type,  # Add rule_type based on item characteristics
-                'detection_reason': f"Detected via {item.get('source', 'system_data')} - {item.get('type', 'Login Item')}",
+                # Add rule_type based on item characteristics
+                'rule_type': rule_type,
+                'detection_reason': (
+                    f"Detected via {item.get('source', 'system_data')} - {item.get('type', 'Login Item')}"
+                ),
                 'entitlement': f"system-detected-{item.get('source', 'unknown')}"
             }
             login_items_data.append(item_dict)
@@ -1234,7 +1370,8 @@ class ProfileGenerator:
             # The merge_managed_login_items_profiles() method will merge this with the initial scan profile
             profile = self.templates.create_enhanced_managed_login_items_profile(
                 app_name,
-                login_items=[],  # Empty - only system-detected items in this profile
+                # Empty - only system-detected items in this profile
+                login_items=[],
                 system_detected_items=login_items_data
             )
             filename = f"{self.MANAGED_LOGIN_ITEMS} - Allow {app_name}.mobileconfig"
@@ -1244,18 +1381,19 @@ class ProfileGenerator:
                 'filename': filename,
                 'profile': profile,
                 'app_name': app_name,
-                'enhanced': True,  # Flag to indicate this is an enhanced profile
+                # Flag to indicate this is an enhanced profile
+                'enhanced': True,
                 'items_count': len(login_items_data),
                 'data_source': 'system_captured'
             }
 
-        except Exception as e:
-            logger.error(f"Error generating enhanced Login Items profile for {app_name}: {e}")
+        except Exception:
+            logger.exception(f"Error generating enhanced Login Items profile for {app_name}")
             return None
 
     def update_profiles_with_system_data(self, app_name: str, bundle_id: str, team_id: str,
-                                         btm_data: str = None, initial_launch_items: set = None,
-                                         current_launch_items: set = None) -> List[Dict]:
+                                         btm_data: str = None, initial_launch_items: set[str] = None,
+                                         current_launch_items: set[str] = None) -> list[dict[str, Any]]:
         """
         Update generated profiles with system-level detection using existing captured data.
         This should be called after the application has been installed and run.

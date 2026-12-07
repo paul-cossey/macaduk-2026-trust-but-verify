@@ -4,13 +4,20 @@
 Security event processor module for parsing and processing security events.
 """
 
+from __future__ import annotations
+
 import json
 import os
 import re
 import subprocess
 import logging
-from typing import List, Dict
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 from ..core.config_manager import get_config
+
+if TYPE_CHECKING:
+    from ..profiles.app_analyzer import AppAnalyzer
+    from ..profiles.profile_generator import ProfileGenerator
 
 # Set up logging
 logger = logging.getLogger(__name__)
@@ -19,11 +26,13 @@ logger = logging.getLogger(__name__)
 class SecurityEventProcessor:
     """Handles parsing and processing of security events from various tools."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         """Initialize SecurityEventProcessor with caching for VirusTotal scans."""
-        self._scanned_urls_cache = {}  # Cache for already scanned URLs {url: result}
+        # Cache for already scanned URLs {url: result}
+        self._scanned_urls_cache = {}
 
-    def _parse_signing_info(self, signing_info_str):
+    @staticmethod
+    def _parse_signing_info(signing_info_str: str) -> dict[str, Any]:
         """Parse signing info string into a dictionary"""
         try:
             # Remove curly braces and split by semicolon
@@ -50,11 +59,12 @@ class SecurityEventProcessor:
                         value = int(value)
                     info[key] = value
             return info
-        except Exception as e:
-            logger.error(f"Error parsing signing info: {e}")
+        except Exception:
+            logger.exception("Error parsing signing info")
             return {}
 
-    def _clean_signing_info(self, signing_info):
+    @staticmethod
+    def _clean_signing_info(signing_info: dict[str, Any]) -> dict[str, Any]:
         """Clean up signing info values"""
         cleaned = {}
         for key, value in signing_info.items():
@@ -84,7 +94,8 @@ class SecurityEventProcessor:
             cleaned[key] = value
         return cleaned
 
-    def _parse_process_ancestors(self, ancestors_str):
+    @staticmethod
+    def _parse_process_ancestors(ancestors_str: str) -> list[dict[str, Any]]:
         """Parse process ancestors string into a list of dictionaries"""
         try:
             # Remove parentheses and split by comma
@@ -97,29 +108,36 @@ class SecurityEventProcessor:
             blocks = re.findall(r'\{([^}]+)\}', content)
 
             for block in blocks:
-                ancestor = {}
-                for item in block.split(';'):
-                    if '=' in item:
-                        key, value = item.split('=', 1)
-                        key = key.strip()
-                        # Clean up the value
-                        value = value.strip().strip('"').strip()
-                        # Remove any escaped quotes and newlines
-                        value = value.replace('\\"', '"').replace('\\n', '').strip()
-                        try:
-                            # Try to convert to int if possible
-                            value = int(value)
-                        except ValueError:
-                            pass
-                        ancestor[key] = value
-                if ancestor:  # Only add if we got some data
+                ancestor = SecurityEventProcessor._parse_ancestor_block(block)
+                # Only add if we got some data
+                if ancestor:
                     ancestors.append(ancestor)
             return ancestors
-        except Exception as e:
-            logger.error(f"Error parsing process ancestors: {e}")
+        except Exception:
+            logger.exception("Error parsing process ancestors")
             return []
 
-    def collect_blockblock_unified_log_events(self, since="10m"):
+    @staticmethod
+    def _parse_ancestor_block(block: str) -> dict[str, Any]:
+        """Parse the key = value; pairs of one process ancestor block, converting integer values."""
+        ancestor = {}
+        for item in block.split(';'):
+            if '=' in item:
+                key, value = item.split('=', 1)
+                key = key.strip()
+                # Clean up the value
+                value = value.strip().strip('"').strip()
+                # Remove any escaped quotes and newlines
+                value = value.replace('\\"', '"').replace('\\n', '').strip()
+                try:
+                    # Try to convert to int if possible
+                    value = int(value)
+                except ValueError:
+                    pass
+                ancestor[key] = value
+        return ancestor
+
+    def collect_blockblock_unified_log_events(self, since: str = "10m") -> None:
         """
         Collect BlockBlock events from the unified log and add them to security_events.
         Only include events with valid path and timestamp, deduplicated.
@@ -155,10 +173,16 @@ class SecurityEventProcessor:
                 "BlockBlock"
             )
 
-        except Exception as e:
-            logger.error(f"Error collecting BlockBlock unified log events: {e}")
+        except Exception:
+            logger.exception("Error collecting BlockBlock unified log events")
 
-    def _parse_and_deduplicate_events(self, stdout_data, parse_func, key_func, tool_name):
+    def _parse_and_deduplicate_events(
+        self,
+        stdout_data: str,
+        parse_func: Callable[[dict[str, Any]], dict[str, Any] | None],
+        key_func: Callable[[dict[str, Any]], tuple[str, str]],
+        tool_name: str
+    ) -> None:
         """
         Parse JSON events from unified log output and deduplicate based on key function.
 
@@ -180,18 +204,19 @@ class SecurityEventProcessor:
             seen = set()
             for event_data in events_data:
                 event = parse_func(event_data)
-                if event:
-                    # Extract key for deduplication
-                    key = key_func(event)
-                    # Validate key has required values
-                    if all(key):
-                        if key not in seen:
-                            self.report_data["security_events"].append(event)
-                            seen.add(key)
+                if not event:
+                    continue
+
+                # Extract key for deduplication
+                key = key_func(event)
+                # Validate key has required values, and skip events already seen
+                if all(key) and key not in seen:
+                    self.report_data["security_events"].append(event)
+                    seen.add(key)
         except json.JSONDecodeError as e:
             print(f"⚠️ Failed to parse {tool_name} JSON output: {e}")
 
-    def _parse_blockblock_json_event_data(self, data):
+    def _parse_blockblock_json_event_data(self, data: dict[str, Any]) -> dict[str, Any] | None:
         """
         Parse a BlockBlock log event from JSON data (not a JSON string)
         and extract event details.
@@ -256,7 +281,8 @@ class SecurityEventProcessor:
         except Exception:
             return None
 
-    def _parse_paste_protection_event(self, data, msg):
+    @staticmethod
+    def _parse_paste_protection_event(data: dict[str, Any], msg: str) -> dict[str, Any] | None:
         """
         Parse a BlockBlock paste protection event (v2.3.0+).
         These events alert on paste operations into Terminal to help thwart ClickFix attacks.
@@ -284,7 +310,8 @@ class SecurityEventProcessor:
             paste_content_preview = ""
             content_match = re.search(r'pasted?[:\s]+([^\n]+)', msg, re.IGNORECASE)
             if content_match:
-                paste_content_preview = content_match.group(1).strip()[:100]  # Limit to 100 chars
+                # Limit to 100 chars
+                paste_content_preview = content_match.group(1).strip()[:100]
 
             # Extract action (allow/block)
             action = "alerted"
@@ -318,7 +345,7 @@ class SecurityEventProcessor:
             logger.debug(f"Error parsing paste protection event: {e}")
             return None
 
-    def collect_lulu_unified_log_events(self, since="10m"):
+    def collect_lulu_unified_log_events(self, since: str = "10m") -> None:
         """
         Collect LuLu events from the unified log and add them to security_events.
         Only include user interaction events, deduplicated.
@@ -359,10 +386,10 @@ class SecurityEventProcessor:
                 "LuLu"
             )
 
-        except Exception as e:
-            logger.error(f"Error collecting LuLu unified log events: {e}")
+        except Exception:
+            logger.exception("Error collecting LuLu unified log events")
 
-    def collect_xprotect_unified_log_events(self, since="10m"):
+    def collect_xprotect_unified_log_events(self, since: str = "10m") -> None:
         """
         Collect XProtect events from the unified log and add them to security_events.
         XProtect events include malware detection, quarantine actions, and security scans.
@@ -398,25 +425,33 @@ class SecurityEventProcessor:
             for line in result.stdout.strip().split('\n'):
                 line = line.strip()
                 if line:
-                    try:
-                        event_data = json.loads(line)
-                        event = self._parse_xprotect_json_event_data(event_data)
-                        if event:
-                            self.report_data["security_events"].append(event)
-                            logger.debug(f"Added XProtect event: {event.get('event', {}).get('type', 'unknown')}")
-
-                    except json.JSONDecodeError:
-                        logger.debug(f"Failed to parse XProtect JSON line: {line[:100]}...")
-                    except Exception as e:
-                        logger.debug(f"Error processing XProtect event: {e}")
+                    self._add_xprotect_event_from_line(line)
 
         except subprocess.TimeoutExpired:
             logger.warning("XProtect log collection timed out")
             print("⚠️ XProtect log collection timed out")
-        except Exception as e:
-            logger.error(f"Error collecting XProtect unified log events: {e}")
+        except Exception:
+            logger.exception("Error collecting XProtect unified log events")
 
-    def _parse_xprotect_json_event_data(self, data):
+    def _add_xprotect_event_from_line(self, line: str) -> None:
+        """Parse one XProtect log JSON line and add the resulting event to security_events.
+
+        Args:
+            line: Non-empty, stripped line of `log show --style json` output
+        """
+        try:
+            event_data = json.loads(line)
+            event = self._parse_xprotect_json_event_data(event_data)
+            if event:
+                self.report_data["security_events"].append(event)
+                logger.debug(f"Added XProtect event: {event.get('event', {}).get('type', 'unknown')}")
+
+        except json.JSONDecodeError:
+            logger.debug(f"Failed to parse XProtect JSON line: {line[:100]}...")
+        except Exception as e:
+            logger.debug(f"Error processing XProtect event: {e}")
+
+    def _parse_xprotect_json_event_data(self, data: dict[str, Any]) -> dict[str, Any] | None:
         """
         Parse an XProtect log event from JSON data and extract event details.
         Returns events related to malware detection, quarantine actions, and security scans.
@@ -453,7 +488,7 @@ class SecurityEventProcessor:
             logger.debug(f"Error parsing XProtect event: {e}")
             return None
 
-    def _parse_xprotect_event_type(self, msg: str) -> tuple:
+    def _parse_xprotect_event_type(self, msg: str) -> tuple[str, dict[str, Any]]:
         """
         Parse XProtect message to determine event type and extract details.
 
@@ -484,7 +519,8 @@ class SecurityEventProcessor:
         # General XProtect activity
         return "activity", details
 
-    def _parse_malware_event(self, msg: str, details: dict) -> tuple:
+    @staticmethod
+    def _parse_malware_event(msg: str, details: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         """Parse malware detection event."""
         file_match = re.search(r'file[:\s]+([^\s]+)', msg, re.IGNORECASE)
         if file_match:
@@ -496,7 +532,8 @@ class SecurityEventProcessor:
 
         return "malware_detection", details
 
-    def _parse_quarantine_event(self, msg: str, details: dict) -> tuple:
+    @staticmethod
+    def _parse_quarantine_event(msg: str, details: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         """Parse quarantine action event."""
         file_match = re.search(r'/[^\s]+', msg)
         if file_match:
@@ -504,7 +541,8 @@ class SecurityEventProcessor:
 
         return "quarantine_action", details
 
-    def _parse_lulu_json_event_data(self, data):
+    @staticmethod
+    def _parse_lulu_json_event_data(data: dict[str, Any]) -> dict[str, Any] | None:
         """
         Parse a LuLu log event from JSON data (not a JSON string)
         and extract event details.
@@ -524,7 +562,8 @@ class SecurityEventProcessor:
             elif '"block"' in msg:
                 action = "blocked"
 
-            # Extract app path - format: "(user) response: "allow" for /Applications/Warp.app, that was trying to connect..."
+            # Extract app path - format:
+            # "(user) response: "allow" for /Applications/Warp.app, that was trying to connect..."
             app_path = ""
             path_match = re.search(r'"(?:allow|block)" for ([^,]+)', msg)
             if path_match:
@@ -560,7 +599,7 @@ class SecurityEventProcessor:
         except Exception:
             return None
 
-    def _extract_urls_from_lulu_events(self, security_events: List[Dict]) -> List[str]:
+    def _extract_urls_from_lulu_events(self, security_events: list[dict[str, Any]]) -> list[str]:
         """
         Extract URLs and IP addresses from LuLu events for VirusTotal scanning.
 
@@ -594,7 +633,8 @@ class SecurityEventProcessor:
         logger.info(f"Extracted {len(urls_to_scan)} URLs from LuLu events: {list(urls_to_scan)}")
         return list(urls_to_scan)
 
-    def _extract_connection_from_lulu_event(self, event: Dict) -> str:
+    @staticmethod
+    def _extract_connection_from_lulu_event(event: dict[str, Any]) -> str:
         """
         Extract connection string from a LuLu event.
 
@@ -626,7 +666,8 @@ class SecurityEventProcessor:
 
         return ""
 
-    def _extract_address_from_connection(self, connection: str) -> str:
+    @staticmethod
+    def _extract_address_from_connection(connection: str) -> str:
         """
         Extract the address part from a connection string, handling both IPv4 and IPv6 formats.
 
@@ -667,7 +708,8 @@ class SecurityEventProcessor:
         # No colons, return as-is (domain name or IPv4 without port)
         return connection
 
-    def _is_scannable_address(self, address: str) -> bool:
+    @staticmethod
+    def _is_scannable_address(address: str) -> bool:
         """
         Check if an IP address or domain is worth scanning.
 
@@ -713,7 +755,7 @@ class SecurityEventProcessor:
             # If it looks like a domain name, scan it
             return '.' in address or len(address) > 4
 
-    def scan_lulu_connections_with_virustotal(self, security_events: List[Dict]) -> List[Dict]:
+    def scan_lulu_connections_with_virustotal(self, security_events: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """
         Scan network connections detected by LuLu using VirusTotal.
         Uses caching to avoid scanning the same URL/IP multiple times.
@@ -752,7 +794,7 @@ class SecurityEventProcessor:
 
         return scan_results
 
-    def _separate_urls_by_cache(self, all_urls: List[str]) -> tuple:
+    def _separate_urls_by_cache(self, all_urls: list[str]) -> tuple[list[str], list[str]]:
         """
         Separate URLs into new and cached lists.
 
@@ -762,7 +804,8 @@ class SecurityEventProcessor:
         Returns:
             Tuple of (new_urls, cached_urls)
         """
-        unique_urls = list(set(all_urls))  # Remove duplicates from this batch
+        # Remove duplicates from this batch
+        unique_urls = list(set(all_urls))
         new_urls = [url for url in unique_urls if url not in self._scanned_urls_cache]
         cached_urls = [url for url in unique_urls if url in self._scanned_urls_cache]
 
@@ -773,7 +816,7 @@ class SecurityEventProcessor:
 
         return new_urls, cached_urls
 
-    def _scan_new_urls(self, new_urls: List[str]) -> List[Dict]:
+    def _scan_new_urls(self, new_urls: list[str]) -> list[dict[str, Any]]:
         """
         Scan new URLs with VirusTotal and cache results.
 
@@ -810,12 +853,13 @@ class SecurityEventProcessor:
                     self._print_scan_status(url, result.get('status', 'unknown'))
 
             except Exception as e:
-                logger.error(f"Error scanning URL {url}: {e}")
+                logger.exception(f"Error scanning URL {url}")
                 print(f"      ❌ Error scanning {url}: {e}")
 
         return scan_results
 
-    def _print_scan_status(self, url: str, status: str):
+    @staticmethod
+    def _print_scan_status(url: str, status: str) -> None:
         """Print scan result status."""
         if status == 'malicious':
             print(f"      ⚠️  FLAGGED AS MALICIOUS: {url}")
@@ -826,21 +870,15 @@ class SecurityEventProcessor:
         else:
             print(f"      ℹ️  Status: {status}")
 
-    def _check_code_signing(self, munki_item_name=None, output_directory=None):
-        """Check code signing information for applications and generate configuration profiles"""
-        print("\nCode Signing Verification & Configuration Profile Generation")
-        print("=" * 60)
-        print("Please drag and drop the applications to check code signing information")
-        print("and automatically generate required configuration profiles.")
-
-        # Import profile generation modules
+    def _init_profile_generator_and_analyzer(
+        self, munki_item_name: str | None, output_directory: str | None
+    ) -> tuple[Any, Any]:
+        """Initialize and return (AppAnalyzer, ProfileGenerator) instances."""
         try:
             from ..profiles.app_analyzer import AppAnalyzer
             from ..profiles.profile_generator import ProfileGenerator
 
-            # Check if self is already a ProfileGenerator (via CompositeTester inheritance)
             if isinstance(self, ProfileGenerator):
-                # Use self as the generator, just update its properties
                 generator = self
                 if output_directory:
                     generator.output_directory = output_directory
@@ -849,267 +887,237 @@ class SecurityEventProcessor:
                 analyzer = AppAnalyzer()
                 print("✅ Configuration profile generation enabled (using inherited generator)")
             else:
-                # Create new instances (when called from standalone SecurityEventProcessor)
                 analyzer = AppAnalyzer()
                 generator = ProfileGenerator(
                     output_directory=output_directory or os.getcwd(),
                     munki_item_name=munki_item_name
                 )
                 print("✅ Configuration profile generation enabled")
+            return analyzer, generator
         except ImportError as e:
             logger.warning(f"Profile generation not available: {e}")
-            analyzer = None
-            generator = None
             print("⚠️  Configuration profile generation not available")
+            return None, None
 
-        application_analyses = []
+    def _run_codesign_check(self, app_path: str) -> None:
+        """Run codesign commands, print results, and update report_data."""
+        ids_result = subprocess.run(
+            ["/usr/bin/codesign", "-dv", app_path],
+            capture_output=True, text=True, check=False
+        )
+        ids = [
+            line.replace("Identifier=", "BundleID: ")
+            for line in ids_result.stderr.splitlines()
+            if line.startswith("Identifier=")
+        ]
+        deep_result = subprocess.run(
+            ["/usr/bin/codesign", "-d", "--deep", "--verbose=2", "-r-", app_path],
+            capture_output=True, text=True, check=False
+        )
+        print("\nFull App Information")
+        print("----------------------------------------------------------------")
+        print(deep_result.stderr.strip())
+        print("----------------------------------------------------------------")
+        print("\n".join(ids))
+        print()
+
+        if "code_signing_results" not in self.report_data:
+            self.report_data["code_signing_results"] = []
+        self.report_data["code_signing_results"].append({
+            "path": app_path,
+            "full_info": deep_result.stderr.strip(),
+            "identifiers": ids
+        })
+
+    def _run_profile_analysis_for_app(
+        self, app_path: str, analyzer: 'AppAnalyzer', munki_item_name: str | None, output_directory: str | None
+    ) -> dict[str, Any] | None:
+        """Run profile analysis for one .app and return the analysis dict, or None."""
+        print(f"\n🔍 Analyzing {os.path.basename(app_path)} for configuration profile requirements...")
+        analysis = analyzer.analyze_application(app_path)
+        if not analysis:
+            return None
+
+        if munki_item_name and output_directory:
+            config = get_config()
+            if config.is_icon_extraction_enabled():
+                try:
+                    from ..utils.file_helpers import FileHelpers
+                    print("\n📱 Extracting application icon...")
+                    icon_path = FileHelpers().extract_app_icon(app_path, output_directory, munki_item_name)
+                    if icon_path:
+                        analysis['extracted_icon'] = {'icon_path': icon_path, 'munki_name': munki_item_name}
+                except Exception as e:
+                    logger.warning(f"Failed to extract icon: {e}")
+                    print(f"   ⚠️  Icon extraction failed: {e}")
+            else:
+                print("\n📱 Icon extraction disabled in config - skipping")
+
+        self._display_app_analysis(app_path, analysis)
+        return analysis
+
+    @staticmethod
+    def _print_required_profiles(required: dict[str, Any]) -> bool:
+        """Print detected profile requirements; return True if any found."""
+        detected_any = False
+        if required.get('pppc'):
+            print(f"   📋 PPPC Requirements: {len(required['pppc'])} detected")
+            detected_any = True
+        if required.get('notifications'):
+            print("   🔔 Notifications: Required")
+            detected_any = True
+        if required.get('system_extensions'):
+            detected_any = True
+        if required.get('kernel_extensions'):
+            print(f"   ⚙️  Kernel Extensions: {len(required['kernel_extensions'])} detected")
+            detected_any = True
+        if required.get('content_filter'):
+            print("   🌐 Content Filter: Required")
+            detected_any = True
+        if required.get('screen_recording'):
+            print("   📺 Screen Recording: Required")
+            detected_any = True
+        if required.get('managed_login_items'):
+            print(f"   🚀 Managed Login Items: {len(required['managed_login_items'])} detected")
+            detected_any = True
+        return detected_any
+
+    @staticmethod
+    def _display_app_analysis(app_path: str, analysis: dict[str, Any]) -> None:
+        """Print sub-app and requirements summary for a single analysis."""
+        sub_apps = analysis.get('sub_applications', [])
+        if sub_apps:
+            print(f"\n🔍 Found {len(sub_apps)} sub-application(s):")
+            for sub_app in sub_apps:
+                sub_name = sub_app.get('app_name', 'Unknown')
+                sub_req = sub_app.get('required_profiles', {})
+                sub_needs = any(sub_req.get(k) for k in (
+                    'pppc', 'notifications', 'system_extensions',
+                    'kernel_extensions', 'content_filter', 'screen_recording', 'managed_login_items'
+                ))
+                label = "Configuration profiles required" if sub_needs else "No configuration profiles needed"
+                print(f"   📱 {sub_name} - {label}")
+
+        required = analysis.get('required_profiles', {})
+        print(f"\n📋 Main Application ({os.path.basename(app_path)}) Requirements:")
+        if not SecurityEventProcessor._print_required_profiles(required):
+            print("   ℹ️  No configuration profile requirements detected")
+
+        manual_warnings = analysis.get('manual_review_warnings', [])
+        if manual_warnings:
+            print(f"\n⚠️  Manual Review Recommendations for {os.path.basename(app_path)}:")
+            for warning in manual_warnings:
+                print(f"   ⚠️  {warning['message']}")
+
+    @staticmethod
+    def _print_profile_entry(profile: dict[str, Any]) -> None:
+        """Print a single profile's summary line and any non-manageable warnings."""
+        print(f"   - {profile['type']}: {profile['filename']}")
+        if profile.get('apps'):
+            print(f"     Apps: {', '.join(profile['apps'])}")
+        warnings = profile.get('non_manageable_warnings', {})
+        if warnings.get('location'):
+            print(
+                f"     ⚠️  Location access detected but cannot be managed via PPPC:"
+                f" {', '.join(warnings['location'])}"
+            )
+        if warnings.get('apple_events_receiver_unknown'):
+            print(
+                "     ⚠️  AppleEvents target unknown (no receiver bundle ID):"
+                f" {', '.join(warnings['apple_events_receiver_unknown'])}"
+            )
+
+    def _generate_and_save_profiles(
+        self, generator: 'ProfileGenerator', application_analyses: list[dict[str, Any]]
+    ) -> None:
+        """Generate profiles from analyses, save them, and update report_data."""
+        print(f"\n📝 Generating configuration profiles for {len(application_analyses)} applications...")
+        try:
+            generated_profiles = generator.generate_profiles_from_analysis(application_analyses)
+            all_manual_warnings = [w for a in application_analyses for w in a.get('manual_review_warnings', [])]
+
+            if "configuration_profiles" not in self.report_data:
+                self.report_data["configuration_profiles"] = {}
+
+            if generated_profiles:
+                saved_files = generator.save_profiles(generated_profiles)
+                print(f"\n✅ Generated {len(generated_profiles)} configuration profiles:")
+                for profile in generated_profiles:
+                    self._print_profile_entry(profile)
+                self.report_data["configuration_profiles"].update({
+                    "generated_profiles": generated_profiles,
+                    "saved_files": saved_files,
+                    "profile_summary": generator.generate_profile_summary(generated_profiles),
+                    "statistics": generator.get_profile_statistics(generated_profiles),
+                    "manual_review_warnings": all_manual_warnings,
+                })
+                print(f"\n📁 Configuration profiles saved to: {generator.output_directory}")
+            else:
+                print("\nℹ️  No configuration profiles were required for the analyzed applications")
+                if all_manual_warnings:
+                    self.report_data["configuration_profiles"]["manual_review_warnings"] = all_manual_warnings
+                    print(
+                        f"\n⚠️  Manual review recommendations available for"
+                        f" {len(all_manual_warnings)} item(s) - see report for details"
+                    )
+        except Exception as e:
+            logger.exception(f"Error generating configuration profiles: {e}")
+            print(f"❌ Error generating configuration profiles: {e}")
+
+    def _store_analyses_in_report(self, application_analyses: list[dict[str, Any]]) -> None:
+        """Store analyses and rosetta info in report_data."""
+        self.report_data["application_analyses"] = application_analyses
+        rosetta_info = {
+            a.get('app_path', 'Unknown'): a['rosetta_info']
+            for a in application_analyses
+            if a.get('rosetta_info')
+        }
+        if rosetta_info:
+            self.report_data["rosetta_info"] = rosetta_info
+            print(f"\n🔍 Rosetta compatibility analysis completed for {len(rosetta_info)} application(s)")
+
+    def _process_one_app_path(
+        self, raw_path: str, analyzer: 'AppAnalyzer', munki_item_name: str | None,
+        output_directory: str | None, application_analyses: list[dict[str, Any]]
+    ) -> None:
+        """Process one dragged app path: check code signing and run profile analysis."""
+        app_path = raw_path.strip('"').strip("'")
+        app_path = re.sub(r'\\(.)', r'\1', app_path)
+        if not os.path.exists(app_path):
+            print(f"❌ Error: Application not found at {app_path}")
+            return
+        print(f"\nChecking code signing for: {app_path}")
+        print("----------------------------------------------------------------")
+        self._run_codesign_check(app_path)
+        if analyzer and app_path.endswith('.app'):
+            analysis = self._run_profile_analysis_for_app(
+                app_path, analyzer, munki_item_name, output_directory
+            )
+            if analysis:
+                application_analyses.append(analysis)
+
+    def _check_code_signing(self, munki_item_name: str | None = None, output_directory: str | None = None) -> None:
+        """Check code signing information for applications and generate configuration profiles"""
+        print("\nCode Signing Verification & Configuration Profile Generation")
+        print("=" * 60)
+        print("Please drag and drop the applications to check code signing information")
+        print("and automatically generate required configuration profiles.")
+
+        analyzer, generator = self._init_profile_generator_and_analyzer(munki_item_name, output_directory)
+        application_analyses: list[dict[str, Any]] = []
 
         while True:
             try:
                 print("\nDrag and drop an application here (or press Enter to skip):")
                 app_path = input().strip()
-
-                # Allow user to skip
                 if not app_path:
                     break
-
-                # Clean up the path - remove quotes and unescape shell-escaped characters
-                # macOS terminal escapes special chars like |, &, (, ), etc. with backslashes
-                import re
-                app_path = app_path.strip('"').strip("'")  # Remove surrounding quotes
-                app_path = re.sub(r'\\(.)', r'\1', app_path)  # Remove escape backslashes
-
-                if not os.path.exists(app_path):
-                    print(f"❌ Error: Application not found at {app_path}")
-                    continue
-
-                print(f"\nChecking code signing for: {app_path}")
-                print("----------------------------------------------------------------")
-
-                # Get Team and Bundle IDs
-                codesign_cmd = ["/usr/bin/codesign", "-dv", app_path]
-                ids_result = subprocess.run(
-                    codesign_cmd,
-                    capture_output=True,
-                    text=True,
-                    check=False
-                )
-
-                # Extract Team and Bundle IDs from stderr (codesign outputs to stderr)
-                ids = []
-                for line in ids_result.stderr.splitlines():
-                    if line.startswith("Identifier="):
-                        ids.append(line.replace("Identifier=", "BundleID: "))
-
-                # Get detailed signing information
-                deep_cmd = ["/usr/bin/codesign", "-d", "--deep", "--verbose=2", "-r-", app_path]
-                deep_result = subprocess.run(
-                    deep_cmd,
-                    capture_output=True,
-                    text=True,
-                    check=False
-                )
-
-                print("\nFull App Information")
-                print("----------------------------------------------------------------")
-                print(deep_result.stderr.strip())
-                print("----------------------------------------------------------------")
-                print("\n".join(ids))
-                print()
-
-                # Add to report data
-                result = {
-                    "path": app_path,
-                    "full_info": deep_result.stderr.strip(),
-                    "identifiers": ids
-                }
-                if "code_signing_results" not in self.report_data:
-                    self.report_data["code_signing_results"] = []
-                self.report_data["code_signing_results"].append(result)
-
-                # Perform configuration profile analysis if analyzer is available
-                if analyzer and app_path.endswith('.app'):
-                    print(f"\n🔍 Analyzing {os.path.basename(app_path)} for configuration profile requirements...")
-                    analysis = analyzer.analyze_application(app_path)
-
-                    if analysis:
-                        application_analyses.append(analysis)
-
-                        # Extract application icon if we have the necessary information
-                        config = get_config()
-                        if munki_item_name and output_directory and config.is_icon_extraction_enabled():
-                            try:
-                                from ..utils.file_helpers import FileHelpers
-                                file_helper = FileHelpers()
-
-                                print("\n📱 Extracting application icon...")
-                                icon_path = file_helper.extract_app_icon(app_path, output_directory, munki_item_name)
-
-                                if icon_path:
-                                    # Add icon information to the analysis
-                                    analysis['extracted_icon'] = {
-                                        'icon_path': icon_path,
-                                        'munki_name': munki_item_name
-                                    }
-
-                            except Exception as e:
-                                logger.warning(f"Failed to extract icon: {e}")
-                                print(f"   ⚠️  Icon extraction failed: {e}")
-                        elif munki_item_name and output_directory and not config.is_icon_extraction_enabled():
-                            print("\n📱 Icon extraction disabled in config - skipping")
-
-                        # Display sub-applications if found
-                        sub_applications = analysis.get('sub_applications', [])
-                        if sub_applications:
-                            print(f"\n🔍 Found {len(sub_applications)} sub-application(s):")
-                            for sub_app in sub_applications:
-                                sub_name = sub_app.get('app_name', 'Unknown')
-                                sub_required = sub_app.get('required_profiles', {})
-
-                                # Check if sub-app needs profiles
-                                sub_needs_profiles = any([
-                                    sub_required.get('pppc'),
-                                    sub_required.get('notifications'),
-                                    sub_required.get('system_extensions'),
-                                    sub_required.get('kernel_extensions'),
-                                    sub_required.get('content_filter'),
-                                    sub_required.get('screen_recording'),
-                                    sub_required.get('managed_login_items')
-                                ])
-
-                                if sub_needs_profiles:
-                                    print(f"   📱 {sub_name} - Configuration profiles required")
-                                else:
-                                    print(f"   📱 {sub_name} - No configuration profiles needed")
-
-                        # Display detected requirements for main app
-                        required = analysis.get('required_profiles', {})
-                        detected_any = False
-
-                        print(f"\n📋 Main Application ({os.path.basename(app_path)}) Requirements:")
-
-                        if required.get('pppc'):
-                            print(f"   📋 PPPC Requirements: {len(required['pppc'])} detected")
-                            detected_any = True
-
-                        if required.get('notifications'):
-                            print("   🔔 Notifications: Required")
-                            detected_any = True
-
-                        if required.get('system_extensions'):
-                            detected_any = True
-
-                        if required.get('kernel_extensions'):
-                            print(f"   ⚙️  Kernel Extensions: {len(required['kernel_extensions'])} detected")
-                            detected_any = True
-
-                        if required.get('content_filter'):
-                            print("   🌐 Content Filter: Required")
-                            detected_any = True
-
-                        if required.get('screen_recording'):
-                            print("   📺 Screen Recording: Required")
-                            detected_any = True
-
-                        if required.get('managed_login_items'):
-                            print(f"   🚀 Managed Login Items: {len(required['managed_login_items'])} detected")
-                            detected_any = True
-
-                        if not detected_any:
-                            print("   ℹ️  No configuration profile requirements detected")
-
-                        # Display manual review warnings if any
-                        manual_warnings = analysis.get('manual_review_warnings', [])
-                        if manual_warnings:
-                            print(f"\n⚠️  Manual Review Recommendations for {os.path.basename(app_path)}:")
-                            for warning in manual_warnings:
-                                print(f"   ⚠️  {warning['message']}")
-
+                self._process_one_app_path(app_path, analyzer, munki_item_name, output_directory, application_analyses)
             except Exception as e:
-                logger.error(f"Error checking code signing: {e}")
+                logger.exception(f"Error checking code signing: {e}")
                 print(f"❌ Error checking code signing: {e}")
 
-        # Generate configuration profiles if we have analyses
         if analyzer and generator and application_analyses:
-            print(f"\n📝 Generating configuration profiles for {len(application_analyses)} applications...")
-            try:
-                generated_profiles = generator.generate_profiles_from_analysis(application_analyses)
-
-                if generated_profiles:
-                    # Save profiles to disk
-                    saved_files = generator.save_profiles(generated_profiles)
-
-                    print(f"\n✅ Generated {len(generated_profiles)} configuration profiles:")
-                    for profile in generated_profiles:
-                        print(f"   - {profile['type']}: {profile['filename']}")
-
-                        # Display apps covered by this profile
-                        if profile.get('apps'):
-                            apps_list = ', '.join(profile['apps'])
-                            print(f"     Apps: {apps_list}")
-
-                        # Display warnings for non-manageable permissions
-                        if profile.get('non_manageable_warnings'):
-                            warnings = profile['non_manageable_warnings']
-                            if warnings.get('bluetooth'):
-                                print(f"     ⚠️  Bluetooth access detected but not manageable via PPPC: {', '.join(warnings['bluetooth'])}")
-                            if warnings['camera']:
-                                print(f"     ⚠️  Camera access detected but not manageable via PPPC (deny-only): {', '.join(warnings['camera'])}")
-                            if warnings['microphone']:
-                                print(f"     ⚠️  Microphone access detected but not manageable via PPPC (deny-only): {', '.join(warnings['microphone'])}")
-                            if warnings['location']:
-                                print(f"     ⚠️  Location access detected but not manageable via PPPC: {', '.join(warnings['location'])}")
-
-                    # Add profile generation results to report data
-                    if "configuration_profiles" not in self.report_data:
-                        self.report_data["configuration_profiles"] = {}
-
-                    # Collect all manual review warnings from analyses
-                    all_manual_warnings = []
-                    for analysis in application_analyses:
-                        manual_warnings = analysis.get('manual_review_warnings', [])
-                        all_manual_warnings.extend(manual_warnings)
-
-                    self.report_data["configuration_profiles"]["generated_profiles"] = generated_profiles
-                    self.report_data["configuration_profiles"]["saved_files"] = saved_files
-                    self.report_data["configuration_profiles"]["profile_summary"] = generator.generate_profile_summary(generated_profiles)
-                    self.report_data["configuration_profiles"]["statistics"] = generator.get_profile_statistics(generated_profiles)
-                    self.report_data["configuration_profiles"]["manual_review_warnings"] = all_manual_warnings
-
-                    print(f"\n📁 Configuration profiles saved to: {generator.output_directory}")
-                else:
-                    print("\nℹ️  No configuration profiles were required for the analyzed applications")
-
-                    # Still collect and report manual review warnings even if no profiles generated
-                    if "configuration_profiles" not in self.report_data:
-                        self.report_data["configuration_profiles"] = {}
-
-                    # Collect all manual review warnings from analyses
-                    all_manual_warnings = []
-                    for analysis in application_analyses:
-                        manual_warnings = analysis.get('manual_review_warnings', [])
-                        all_manual_warnings.extend(manual_warnings)
-
-                    if all_manual_warnings:
-                        self.report_data["configuration_profiles"]["manual_review_warnings"] = all_manual_warnings
-                        print(f"\n⚠️  Manual review recommendations available for {len(all_manual_warnings)} item(s) - see report for details")
-
-            except Exception as e:
-                logger.error(f"Error generating configuration profiles: {e}")
-                print(f"❌ Error generating configuration profiles: {e}")
-
-        # Process application analyses for report data (regardless of profile generation)
+            self._generate_and_save_profiles(generator, application_analyses)
         if application_analyses:
-            self.report_data["application_analyses"] = application_analyses
-
-            # Extract Rosetta information for the report
-            rosetta_info = {}
-            for analysis in application_analyses:
-                app_path = analysis.get('app_path', 'Unknown')
-                rosetta_data = analysis.get('rosetta_info', {})
-                if rosetta_data:  # Only add if there's Rosetta data
-                    rosetta_info[app_path] = rosetta_data
-
-            if rosetta_info:
-                self.report_data["rosetta_info"] = rosetta_info
-                print(f"\n🔍 Rosetta compatibility analysis completed for {len(rosetta_info)} application(s)")
+            self._store_analyses_in_report(application_analyses)

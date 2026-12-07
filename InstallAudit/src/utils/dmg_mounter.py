@@ -14,13 +14,14 @@ import logging
 import os
 import plistlib
 import subprocess
+from typing import Optional
 
 logger = logging.getLogger(__name__)
 
 HDIUTIL = "/usr/bin/hdiutil"
 
 
-def _get_first_plist(text_string):
+def _get_first_plist(text_string: str) -> tuple[str, str]:
     """Extract the first plist from a string that may contain non-plist text.
 
     hdiutil output can include SLA/EULA text before the actual plist data,
@@ -49,7 +50,7 @@ def _get_first_plist(text_string):
     )
 
 
-def _dmg_has_sla(dmg_path):
+def _dmg_has_sla(dmg_path: str) -> bool:
     """Check if a DMG has a Software License Agreement.
 
     DMGs with SLAs require 'Y' on stdin to accept before mounting.
@@ -86,7 +87,7 @@ def _dmg_has_sla(dmg_path):
     return False
 
 
-def mount_dmg(dmg_path, timeout=120):
+def mount_dmg(dmg_path: str, timeout: int = 120) -> Optional[str]:
     """Mount a DMG file using the AutoPkg approach.
 
     Handles DMGs with SLAs by checking first and only sending 'Y' if needed.
@@ -125,10 +126,10 @@ def mount_dmg(dmg_path, timeout=120):
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait()
-        logger.error(f"DMG mount timed out for {dmg_path}")
+        logger.exception(f"DMG mount timed out for {dmg_path}")
         return None
-    except OSError as err:
-        logger.error(f"hdiutil execution failed: {err}")
+    except OSError:
+        logger.exception("hdiutil execution failed")
         return None
 
     if proc.returncode != 0:
@@ -144,7 +145,7 @@ def mount_dmg(dmg_path, timeout=120):
     try:
         output = plistlib.loads(pliststr.encode())
     except Exception:
-        logger.error(f"Mounting {dmg_path} failed: unexpected output from hdiutil")
+        logger.exception(f"Mounting {dmg_path} failed: unexpected output from hdiutil")
         return None
 
     # Find mount point
@@ -158,7 +159,7 @@ def mount_dmg(dmg_path, timeout=120):
     return None
 
 
-def unmount_dmg(mount_point, timeout=30):
+def unmount_dmg(mount_point: str, timeout: int = 30) -> bool:
     """Unmount a previously mounted DMG.
 
     Args:
@@ -196,7 +197,7 @@ def unmount_dmg(mount_point, timeout=30):
         return False
 
 
-def _force_detach(mount_point):
+def _force_detach(mount_point: str) -> bool:
     """Force detach a mount point as a fallback.
 
     Args:

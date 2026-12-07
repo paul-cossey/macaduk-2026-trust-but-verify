@@ -7,6 +7,7 @@ System comparison methods for InstallAudit.
 import subprocess
 import logging
 from datetime import datetime
+from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -24,15 +25,50 @@ class SystemComparator:
     NULL_VALUE = '(null)'
     UNKNOWN_DEVELOPER = 'Unknown Developer'
     PLIST_EXTENSION = '.plist'
+    APPLE_IDENTIFIER_PREFIXES = ('com.apple.', '16.com.apple.', '8.com.apple.', '2.com.apple.')
 
-    def __init__(self, initial_sysext=None, initial_btm=None, initial_notifications=None, report_data=None):
+    # BTM item key and the label of its line in the BTM output, checked in this order
+    BTM_FIELDS = (
+        ('uuid', 'UUID:'),
+        ('name', FIELD_NAME),
+        ('developer_name', FIELD_DEVELOPER_NAME),
+        ('team_identifier', FIELD_TEAM_IDENTIFIER),
+        ('type', FIELD_TYPE),
+        ('flags', 'Flags:'),
+        ('disposition', 'Disposition:'),
+        ('identifier', FIELD_IDENTIFIER),
+        ('url', 'URL:'),
+        ('executable_path', FIELD_EXECUTABLE_PATH),
+        ('generation', 'Generation:'),
+        ('parent_identifier', 'Parent Identifier:'),
+    )
+
+    # BTM item key, label in the change details, and whether a "(null)" value is left out
+    BTM_DETAIL_FIELDS = (
+        ('identifier', 'Identifier', False),
+        ('name', 'Name', True),
+        ('type', 'Type', False),
+        ('team_identifier', 'Team Identifier', False),
+        ('url', 'URL', True),
+        ('executable_path', 'Executable Path', True),
+        ('developer_name', 'Developer', True),
+        ('flags', 'Flags', False),
+    )
+
+    def __init__(
+        self,
+        initial_sysext: Optional[str] = None,
+        initial_btm: Optional[str] = None,
+        initial_notifications: Optional[list[dict[str, Any]]] = None,
+        report_data: Optional[dict[str, Any]] = None
+    ) -> None:
         """Initialize SystemComparator with initial state data."""
         self.initial_sysext = initial_sysext
         self.initial_btm = initial_btm
         self.initial_notifications = initial_notifications
         self.report_data = report_data or {}
 
-    def _compare_system_checks(self):
+    def _compare_system_checks(self) -> Optional[dict[str, Any]]:
         """Compare current system state with initial state"""
         try:
             print("\n\nComparing system states")
@@ -82,11 +118,11 @@ class SystemComparator:
             return changes
 
         except Exception as e:
-            logger.error(f"Error comparing system states: {e}")
+            logger.exception("Error comparing system states")
             print(f"❌ Error comparing system states: {e}")
             return None
 
-    def _compare_system_extensions(self):
+    def _compare_system_extensions(self) -> list[str]:
         """Check system extensions and return list of new extensions"""
         print("Checking system extensions changes...")
         current_sysext = subprocess.run(
@@ -104,7 +140,7 @@ class SystemComparator:
                 return list(new_extensions)
         return []
 
-    def _parse_btm_items(self, btm_output):
+    def _parse_btm_items(self, btm_output: Optional[str]) -> dict[str, dict[str, Any]]:
         """Parse BTM output into structured items with full details using correct BTM format"""
         items = {}
         if not btm_output:
@@ -114,7 +150,7 @@ class SystemComparator:
         current_item = None
         current_item_data = {}
 
-        for _i, line in enumerate(lines):
+        for line in lines:
             line_stripped = line.strip()
 
             # Look for item numbers like "#1:", "#2:", etc.
@@ -125,63 +161,11 @@ class SystemComparator:
 
                 # Start new item
                 current_item = line_stripped
-                current_item_data = {
-                    'item_number': line_stripped,
-                    'uuid': '',
-                    'name': '',
-                    'developer_name': '',
-                    'team_identifier': '',
-                    'type': '',
-                    'flags': '',
-                    'disposition': '',
-                    'identifier': '',
-                    'url': '',
-                    'executable_path': '',
-                    'generation': '',
-                    'parent_identifier': '',
-                    'is_managed': False,
-                    'is_legacy': False,
-                    'raw_lines': [line],
-                    'details': []
-                }
+                current_item_data = self._new_btm_item(line_stripped, line)
 
             elif current_item is not None and line_stripped:
                 current_item_data['raw_lines'].append(line)
-
-                # Parse specific fields based on actual BTM format
-                if 'UUID:' in line:
-                    current_item_data['uuid'] = line.split('UUID:')[1].strip()
-                elif self.FIELD_NAME in line and self.FIELD_DEVELOPER_NAME not in line:
-                    current_item_data['name'] = line.split(self.FIELD_NAME)[1].strip()
-                elif self.FIELD_DEVELOPER_NAME in line:
-                    current_item_data['developer_name'] = line.split(self.FIELD_DEVELOPER_NAME)[1].strip()
-                elif self.FIELD_TEAM_IDENTIFIER in line:
-                    current_item_data['team_identifier'] = line.split(self.FIELD_TEAM_IDENTIFIER)[1].strip()
-                elif self.FIELD_TYPE in line:
-                    current_item_data['type'] = line.split(self.FIELD_TYPE)[1].strip()
-                elif 'Flags:' in line:
-                    current_item_data['flags'] = line.split('Flags:')[1].strip()
-                    # Check if managed and legacy flags are present
-                    if 'managed' in line.lower():
-                        current_item_data['is_managed'] = True
-                    if 'legacy' in line.lower():
-                        current_item_data['is_legacy'] = True
-                elif 'Disposition:' in line:
-                    current_item_data['disposition'] = line.split('Disposition:')[1].strip()
-                elif line.strip().startswith(self.FIELD_IDENTIFIER):  # Use strip() to handle leading spaces
-                    current_item_data['identifier'] = line.split(self.FIELD_IDENTIFIER)[1].strip()
-                elif 'URL:' in line:
-                    current_item_data['url'] = line.split('URL:')[1].strip()
-                elif self.FIELD_EXECUTABLE_PATH in line:
-                    current_item_data['executable_path'] = line.split(self.FIELD_EXECUTABLE_PATH)[1].strip()
-                elif 'Generation:' in line:
-                    current_item_data['generation'] = line.split('Generation:')[1].strip()
-                elif 'Parent Identifier:' in line:
-                    current_item_data['parent_identifier'] = line.split('Parent Identifier:')[1].strip()
-
-                # Collect interesting details for reporting
-                if any(keyword in line for keyword in [self.FIELD_NAME, self.FIELD_TYPE, self.FIELD_IDENTIFIER, 'URL:', self.FIELD_EXECUTABLE_PATH, self.FIELD_DEVELOPER_NAME, self.FIELD_TEAM_IDENTIFIER]):
-                    current_item_data['details'].append(line.strip())
+                self._apply_btm_line(current_item_data, line)
 
         # Don't forget the last item
         if current_item is not None and current_item_data:
@@ -189,7 +173,67 @@ class SystemComparator:
 
         return items
 
-    def _compare_btm_database(self):
+    @staticmethod
+    def _new_btm_item(item_number: str, header_line: str) -> dict[str, Any]:
+        """Return an empty BTM item for the "#n:" header line."""
+        return {
+            'item_number': item_number,
+            'uuid': '',
+            'name': '',
+            'developer_name': '',
+            'team_identifier': '',
+            'type': '',
+            'flags': '',
+            'disposition': '',
+            'identifier': '',
+            'url': '',
+            'executable_path': '',
+            'generation': '',
+            'parent_identifier': '',
+            'is_managed': False,
+            'is_legacy': False,
+            'raw_lines': [header_line],
+            'details': []
+        }
+
+    def _apply_btm_line(self, item: dict[str, Any], line: str) -> None:
+        """Record the field on a BTM item line, and keep interesting lines as details.
+
+        Args:
+            item: The BTM item being built
+            line: A line from the item's section of the BTM output
+        """
+        # Parse specific fields based on actual BTM format
+        for key, label in self.BTM_FIELDS:
+            if self._line_has_btm_label(label, line):
+                item[key] = line.split(label)[1].strip()
+                if label == 'Flags:':
+                    # Check if managed and legacy flags are present
+                    if 'managed' in line.lower():
+                        item['is_managed'] = True
+                    if 'legacy' in line.lower():
+                        item['is_legacy'] = True
+                break
+
+        # Collect interesting details for reporting
+        detail_keywords = [
+            self.FIELD_NAME, self.FIELD_TYPE, self.FIELD_IDENTIFIER, 'URL:',
+            self.FIELD_EXECUTABLE_PATH, self.FIELD_DEVELOPER_NAME, self.FIELD_TEAM_IDENTIFIER
+        ]
+        if any(keyword in line for keyword in detail_keywords):
+            item['details'].append(line.strip())
+
+    @classmethod
+    def _line_has_btm_label(cls, label: str, line: str) -> bool:
+        """Check whether the line carries the BTM field label."""
+        if label == cls.FIELD_NAME:
+            return label in line and cls.FIELD_DEVELOPER_NAME not in line
+        if label == cls.FIELD_IDENTIFIER:
+            # Use strip() to handle leading spaces
+            return line.strip().startswith(label)
+        return label in line
+
+    def _compare_btm_database(self) -> list[dict[str, Any]]:
         """Check BTM database and return list of BTM changes"""
         current_btm = subprocess.run(
             ["sfltool", "dumpbtm"],
@@ -205,68 +249,58 @@ class SystemComparator:
         current_btm_items = self._parse_btm_items(current_btm)
 
         # Find new items by comparing identifiers for ALL BTM items (managed and non-managed)
-        initial_all_identifiers = {
-            data['identifier'] for data in initial_btm_items.values()
-            if data.get('identifier') and data['identifier'] not in [self.NULL_VALUE, self.UNKNOWN_DEVELOPER]
-        }
-        current_all_identifiers = {
-            data['identifier'] for data in current_btm_items.values()
-            if data.get('identifier') and data['identifier'] not in [self.NULL_VALUE, self.UNKNOWN_DEVELOPER]
-        }
+        initial_all_identifiers = self._btm_identifiers(initial_btm_items)
+        current_all_identifiers = self._btm_identifiers(current_btm_items)
         new_identifiers = current_all_identifiers - initial_all_identifiers
 
         # Create detailed reports for ALL new BTM items (managed and non-managed)
-        btm_changes = []
-        for _item_key, item_data in current_btm_items.items():
-            if (item_data.get('identifier') in new_identifiers
-                    and item_data.get('identifier')
-                    and item_data['identifier'] not in [self.NULL_VALUE, self.UNKNOWN_DEVELOPER]
-                    and not item_data['identifier'].startswith('com.apple.')
-                    and not item_data['identifier'].startswith('16.com.apple.')
-                    and not item_data['identifier'].startswith('8.com.apple.')
-                    and not item_data['identifier'].startswith('2.com.apple.')):
+        return [
+            self._btm_change(item_data)
+            for item_data in current_btm_items.values()
+            if self._is_reportable_btm_item(item_data, new_identifiers)
+        ]
 
-                # Create a detailed description
-                details = []
-                if item_data.get('identifier'):
-                    details.append(f"Identifier: {item_data['identifier']}")
-                if item_data.get('name') and item_data['name'] != self.NULL_VALUE:
-                    details.append(f"Name: {item_data['name']}")
-                if item_data.get('type'):
-                    details.append(f"Type: {item_data['type']}")
-                if item_data.get('team_identifier'):
-                    details.append(f"Team Identifier: {item_data['team_identifier']}")
-                if item_data.get('url') and item_data['url'] != self.NULL_VALUE:
-                    details.append(f"URL: {item_data['url']}")
-                if item_data.get('executable_path') and item_data['executable_path'] != self.NULL_VALUE:
-                    details.append(f"Executable Path: {item_data['executable_path']}")
-                if item_data.get('developer_name') and item_data['developer_name'] != self.NULL_VALUE:
-                    details.append(f"Developer: {item_data['developer_name']}")
-                if item_data.get('flags'):
-                    details.append(f"Flags: {item_data['flags']}")
+    def _btm_identifiers(self, btm_items: dict[str, dict[str, Any]]) -> set[str]:
+        """Return the identifiers of the BTM items, leaving out empty and placeholder ones."""
+        return {
+            data['identifier'] for data in btm_items.values()
+            if data.get('identifier') and data['identifier'] not in [self.NULL_VALUE, self.UNKNOWN_DEVELOPER]
+        }
 
-                # Determine the type based on managed status
-                is_managed = item_data.get('is_managed', False)
-                item_type = 'managed_login_item' if is_managed else 'login_item'
-                summary_prefix = 'New Managed Login Item' if is_managed else 'New Login Item'
+    def _is_reportable_btm_item(self, item_data: dict[str, Any], new_identifiers: set[str]) -> bool:
+        """A BTM item is reportable if it is new and is neither a placeholder nor an Apple item."""
+        identifier = item_data.get('identifier')
+        # new_identifiers never holds empty, "(null)" or "Unknown Developer" identifiers
+        return identifier in new_identifiers and not identifier.startswith(self.APPLE_IDENTIFIER_PREFIXES)
 
-                btm_change = {
-                    'type': item_type,
-                    'identifier': item_data['identifier'],
-                    'name': item_data.get('name', ''),
-                    'team_identifier': item_data.get('team_identifier', ''),
-                    'executable_path': item_data.get('executable_path', ''),
-                    'url': item_data.get('url', ''),
-                    'summary': f"{summary_prefix}: {item_data['identifier']}",
-                    'details': details,
-                    'raw_btm_section': '\n'.join(item_data['raw_lines']),
-                    'is_managed': is_managed
-                }
-                btm_changes.append(btm_change)
+    def _btm_change(self, item_data: dict[str, Any]) -> dict[str, Any]:
+        """Describe a new BTM item as a login item change."""
+        # Create a detailed description
+        details = []
+        for key, label, skip_null in self.BTM_DETAIL_FIELDS:
+            value = item_data.get(key)
+            if value and not (skip_null and value == self.NULL_VALUE):
+                details.append(f"{label}: {value}")
 
-        return btm_changes
+        # Determine the type based on managed status
+        is_managed = item_data.get('is_managed', False)
+        item_type = 'managed_login_item' if is_managed else 'login_item'
+        summary_prefix = 'New Managed Login Item' if is_managed else 'New Login Item'
 
-    def _get_launch_items(self):
+        return {
+            'type': item_type,
+            'identifier': item_data['identifier'],
+            'name': item_data.get('name', ''),
+            'team_identifier': item_data.get('team_identifier', ''),
+            'executable_path': item_data.get('executable_path', ''),
+            'url': item_data.get('url', ''),
+            'summary': f"{summary_prefix}: {item_data['identifier']}",
+            'details': details,
+            'raw_btm_section': '\n'.join(item_data['raw_lines']),
+            'is_managed': is_managed
+        }
+
+    def _get_launch_items(self) -> set[str]:
         """Get current launch daemon and agent files"""
         items = set()
         try:
@@ -290,7 +324,7 @@ class SystemComparator:
             pass
         return items
 
-    def _compare_launch_items(self):
+    def _compare_launch_items(self) -> list[str]:
         """Check actual LaunchDaemons and LaunchAgents files and return file changes"""
         initial_launch_items = getattr(self, 'initial_launch_items', set())
         current_launch_items = self._get_launch_items()
@@ -304,7 +338,7 @@ class SystemComparator:
             return [f"New file: {item}" for item in sorted(new_launch_items)]
         return []
 
-    def _compare_notifications_database(self):
+    def _compare_notifications_database(self) -> tuple[list[dict[str, Any]], dict[str, int]]:
         """Check notifications database changes and return changes and stats"""
         print("Checking notifications database changes...")
         current_notifications = self._check_notifications_db()
@@ -357,7 +391,10 @@ class SystemComparator:
                         "name": current_notif.get('name', ''),
                         "old_status": initial_notif['status'],
                         "new_status": current_notif['status'],
-                        "details": f"Permission changed for {bundle_id}: {initial_notif['status']} → {current_notif['status']}",
+                        "details": (
+                            f"Permission changed for {bundle_id}: "
+                            f"{initial_notif['status']} → {current_notif['status']}"
+                        ),
                         "is_helper": current_notif.get('is_helper', False),
                         "path": current_notif.get('path', ''),
                         "timestamp": datetime.now().strftime('%Y-%m-%d %H:%M:%S')
@@ -387,9 +424,11 @@ class SystemComparator:
 
         return notification_changes, stats
 
-    def _compare_versions(self, version1, version2):
+    @staticmethod
+    def _compare_versions(version1: str, version2: str) -> int:
         """Compare two version strings"""
-        def normalize(v):
+        def normalize(v: str) -> list[int]:
+            """Split a dotted version string into integer parts."""
             return [int(x) for x in v.split(".")]
 
         v1 = normalize(version1)

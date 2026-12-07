@@ -153,7 +153,7 @@
                 <li><a href="#workflow-9">9. Generate Enhanced Profiles Workflow (Munki)</a></li>
                 <li><a href="#workflow-10">10. Setup Tester and Catalog Workflow</a></li>
                 <li><a href="#workflow-11">11. Select Item from Catalog Workflow</a></li>
-                <li><a href="#workflow-12">12. Generate EA and Recipe Workflow</a></li>
+                <li><a href="#workflow-12">12. Generate EA Workflow</a></li>
             </ul>
         </div>
 
@@ -704,52 +704,28 @@ flowchart TD
         <div class="diagram-container">
             <div class="mermaid">
 flowchart TD
-    Start([_generate_ea_and_recipe]) --> CheckCatalogItem{current_catalog_item Exists?}
+    Start([_generate_ea]) --> CheckCatalogItem{current_catalog_item Exists?}
     CheckCatalogItem -->|No| ReturnEarly[Return Early]
-    CheckCatalogItem -->|Yes| ImportModules[Import Generators]
-    ImportModules --> CleanName[Clean Munki Name]
+    CheckCatalogItem -->|Yes| CleanName[Clean Munki Name]
     CleanName --> CreateFolder[Create Munki Folder]
     CreateFolder --> CheckEAEnabled{EA Creation Enabled?}
     CheckEAEnabled -->|No| LogEADisabled[Log: EA disabled]
-    CheckEAEnabled -->|Yes| InitEAGen[Initialize EA Generator]
-    InitEAGen --> GenerateEA[Generate Extension Attribute]
+    CheckEAEnabled -->|Yes| GenerateEA[Generate Extension Attribute]
     GenerateEA --> CheckEAResult{EA Generated?}
-    CheckEAResult -->|Yes| StoreEAPath[Store EA Path]
-    CheckEAResult -->|No| CheckRecipeEnabled
-    StoreEAPath --> LogEASuccess[Log: EA Generated]
-    LogEASuccess --> CheckRecipeEnabled{Recipe Creation Enabled?}
-    LogEADisabled --> CheckRecipeEnabled
-    CheckRecipeEnabled -->|No| LogRecipeDisabled[Log: Recipe disabled]
-    LogRecipeDisabled --> End([End])
-    CheckRecipeEnabled -->|Yes| CheckRecipeExists[Check if Recipe Exists]
-    CheckRecipeExists --> RecipeExists{Recipe Exists?}
-    RecipeExists -->|Yes & EA| UpdateWithEA[Update Recipe with EA]
-    UpdateWithEA --> LogUpdated[Log: Updated]
-    LogUpdated --> End
-    RecipeExists -->|Yes & No EA| LogRecipeExists[Log: Exists]
-    LogRecipeExists --> End
-    RecipeExists -->|No| LogGenerating[Log: Generating]
-    LogGenerating --> CheckIcon[Check for Icon]
-    CheckIcon --> GenerateRecipe[Generate Recipe]
-    GenerateRecipe --> CheckRecipeResult{Generated?}
-    CheckRecipeResult -->|Yes| LogRecipeSuccess[Log: Success]
-    LogRecipeSuccess --> End
-    CheckRecipeResult -->|No| End
+    CheckEAResult -->|Yes| LogEASuccess[Log: EA Generated]
+    CheckEAResult -->|No| End([End])
+    LogEASuccess --> End
+    LogEADisabled --> End
     ReturnEarly --> End
 
     style CheckCatalogItem fill:#ffeb9c
     style CheckEAEnabled fill:#d5e8d4
-    style CheckRecipeEnabled fill:#d5e8d4
-    style RecipeExists fill:#ffeb9c
             </div>
         </div>
         <div class="features">
             <strong>Smart Features:</strong>
             <ul>
                 <li><strong>Configuration Checks</strong> - Respects enable/disable settings</li>
-                <li><strong>Existence Detection</strong> - Detects existing recipes</li>
-                <li><strong>Merge Support</strong> - Updates existing recipe with EA</li>
-                <li><strong>Icon Detection</strong> - Automatically includes if found</li>
             </ul>
         </div>
 

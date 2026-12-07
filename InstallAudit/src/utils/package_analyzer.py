@@ -7,7 +7,7 @@ Package analysis module for checking deprecated dependencies in PKG files.
 import subprocess
 import os
 import logging
-from typing import Dict, List, Any, Optional
+from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 class PackageAnalyzer:
     """Analyzes PKG files for deprecated dependencies and other issues."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         """Initialize the PackageAnalyzer."""
         self.pkgcheck_script = os.path.join(
             os.path.dirname(__file__),
@@ -23,7 +23,7 @@ class PackageAnalyzer:
         )
         self.cache_directory = '/Library/Managed Installs/Cache'
 
-    def analyze_packages_in_cache(self) -> Dict[str, Any]:
+    def analyze_packages_in_cache(self) -> dict[str, Any]:
         """
         Analyze all packages in the Munki cache directory.
 
@@ -38,16 +38,7 @@ class PackageAnalyzer:
                 return {"error": "Cache directory not found"}
 
             # Find all packages in cache
-            packages_found = []
-            dmgs_found = []
-
-            for item in os.listdir(self.cache_directory):
-                item_path = os.path.join(self.cache_directory, item)
-                if os.path.isfile(item_path):
-                    if item.lower().endswith(('.pkg', '.mpkg')):
-                        packages_found.append(item_path)
-                    elif item.lower().endswith('.dmg'):
-                        dmgs_found.append(item_path)
+            packages_found, dmgs_found = self._find_cache_items()
 
             if not packages_found and not dmgs_found:
                 print("ℹ️  No PKG or DMG files found in cache directory")
@@ -55,32 +46,15 @@ class PackageAnalyzer:
 
             print(f"📦 Found {len(packages_found)} PKG file(s) and {len(dmgs_found)} DMG file(s)")
 
+            # Analyze PKG files directly, then DMG files (which may contain PKGs)
             analysis_results = []
-
-            # Analyze PKG files directly
-            for pkg_path in packages_found:
-                print(f"🔍 Analyzing {os.path.basename(pkg_path)}...")
-                result = self._analyze_single_package(pkg_path)
+            for item_path in packages_found + dmgs_found:
+                print(f"🔍 Analyzing {os.path.basename(item_path)}...")
+                result = self._analyze_single_package(item_path)
                 if result:
                     analysis_results.append(result)
 
-            # Analyze DMG files (which may contain PKGs)
-            for dmg_path in dmgs_found:
-                print(f"🔍 Analyzing {os.path.basename(dmg_path)}...")
-                result = self._analyze_single_package(dmg_path)
-                if result:
-                    analysis_results.append(result)
-
-            # Summary
-            total_issues = sum(len(result.get('deprecated_dependencies', [])) for result in analysis_results)
-            critical_issues = sum(len(result.get('critical_issues', [])) for result in analysis_results)
-
-            if total_issues > 0:
-                print(f"⚠️  Found {total_issues} deprecated dependency issue(s)")
-                if critical_issues > 0:
-                    print(f"🚨 Found {critical_issues} critical issue(s) (Python 2 usage)")
-            else:
-                print("✅ No deprecated dependencies found")
+            total_issues, critical_issues = self._print_issue_summary(analysis_results)
 
             return {
                 "packages_found": len(packages_found) + len(dmgs_found),
@@ -90,11 +64,42 @@ class PackageAnalyzer:
             }
 
         except Exception as e:
-            logger.error(f"Error analyzing packages: {e}")
+            logger.exception("Error analyzing packages")
             print(f"❌ Error analyzing packages: {e}")
             return {"error": str(e)}
 
-    def analyze_single_package(self, package_path: str) -> Optional[Dict[str, Any]]:
+    def _find_cache_items(self) -> tuple[list[str], list[str]]:
+        """Return the (PKG/MPKG paths, DMG paths) of regular files in the cache directory."""
+        packages_found = []
+        dmgs_found = []
+
+        for item in os.listdir(self.cache_directory):
+            item_path = os.path.join(self.cache_directory, item)
+            if not os.path.isfile(item_path):
+                continue
+            if item.lower().endswith(('.pkg', '.mpkg')):
+                packages_found.append(item_path)
+            elif item.lower().endswith('.dmg'):
+                dmgs_found.append(item_path)
+
+        return packages_found, dmgs_found
+
+    @staticmethod
+    def _print_issue_summary(analysis_results: list[dict[str, Any]]) -> tuple[int, int]:
+        """Print the issue summary and return (total_issues, critical_issues)."""
+        total_issues = sum(len(result.get('deprecated_dependencies', [])) for result in analysis_results)
+        critical_issues = sum(len(result.get('critical_issues', [])) for result in analysis_results)
+
+        if total_issues > 0:
+            print(f"⚠️  Found {total_issues} deprecated dependency issue(s)")
+            if critical_issues > 0:
+                print(f"🚨 Found {critical_issues} critical issue(s) (Python 2 usage)")
+        else:
+            print("✅ No deprecated dependencies found")
+
+        return total_issues, critical_issues
+
+    def analyze_single_package(self, package_path: str) -> Optional[dict[str, Any]]:
         """
         Analyze a single package file (public method for external use).
 
@@ -125,11 +130,11 @@ class PackageAnalyzer:
             return result
 
         except Exception as e:
-            logger.error(f"Error analyzing package: {e}")
+            logger.exception("Error analyzing package")
             print(f"❌ Error analyzing package: {e}")
             return {"error": str(e)}
 
-    def _analyze_single_package(self, package_path: str) -> Optional[Dict[str, Any]]:
+    def _analyze_single_package(self, package_path: str) -> Optional[dict[str, Any]]:
         """
         Analyze a single package file using the pkgcheck script.
 
@@ -145,7 +150,8 @@ class PackageAnalyzer:
                 [self.pkgcheck_script, package_path],
                 capture_output=True,
                 text=True,
-                timeout=120  # 2 minute timeout
+                # 2 minute timeout
+                timeout=120
             )
 
             if result.returncode != 0:
@@ -163,11 +169,28 @@ class PackageAnalyzer:
             print(f"   ❌ Analysis timed out for {os.path.basename(package_path)}")
             return None
         except Exception as e:
-            logger.error(f"Error analyzing {package_path}: {e}")
+            logger.exception(f"Error analyzing {package_path}")
             print(f"   ❌ Error analyzing {os.path.basename(package_path)}: {e}")
             return None
 
-    def _parse_pkgcheck_output(self, output: str, package_path: str) -> Dict[str, Any]:
+    _PACKAGE_INFO_KEYS = {
+        'PKG_NAME': 'name',
+        'PKG_TYPE': 'type',
+        'PKG_IDENTIFIER': 'identifier',
+        'PKG_VERSION': 'version',
+        'PKG_LOCATION': 'install_location',
+        'PKG_COMPONENTS': 'components_count',
+    }
+
+    _COMPONENT_INFO_KEYS = {
+        'PKG_TYPE': 'type',
+        'PKG_IDENTIFIER': 'identifier',
+        'PKG_VERSION': 'version',
+        'PKG_LOCATION': 'install_location',
+    }
+
+    @staticmethod
+    def _parse_pkgcheck_output(output: str, package_path: str) -> dict[str, Any]:
         """
         Parse the structured output from pkgcheck script.
 
@@ -178,7 +201,7 @@ class PackageAnalyzer:
         Returns:
             Dict containing parsed analysis results
         """
-        result = {
+        result: dict[str, Any] = {
             "package_path": package_path,
             "package_name": os.path.basename(package_path),
             "package_info": {},
@@ -198,123 +221,106 @@ class PackageAnalyzer:
             if ':' not in line:
                 continue
 
-            # Main package information
-            if line.startswith('PKG_NAME:'):
-                result["package_info"]["name"] = line.split(':', 1)[1]
-            elif line.startswith('PKG_TYPE:'):
-                result["package_info"]["type"] = line.split(':', 1)[1]
-            elif line.startswith('PKG_IDENTIFIER:'):
-                result["package_info"]["identifier"] = line.split(':', 1)[1]
-            elif line.startswith('PKG_VERSION:'):
-                result["package_info"]["version"] = line.split(':', 1)[1]
-            elif line.startswith('PKG_LOCATION:'):
-                result["package_info"]["install_location"] = line.split(':', 1)[1]
-            elif line.startswith('PKG_SIGNATURE:'):
-                result["signature"] = line.split(':', 1)[1]
-            elif line.startswith('PKG_NOTARIZED:'):
-                result["notarized"] = line.split(':', 1)[1]
-            elif line.startswith('PKG_COMPONENTS:'):
-                result["package_info"]["components_count"] = line.split(':', 1)[1]
-
-            # Component information (indented lines)
-            elif line.startswith('    PKG_INFO:'):
+            key, _, value = line.partition(':')
+            if key == '    PKG_INFO':
                 # New component
                 current_component = {
-                    "name": line.split(':', 1)[1],
+                    "name": value,
                     "info": {},
-                    "status": "enabled"  # default
+                    # Stays enabled until a PKG_STATUS line overrides it
+                    "status": "enabled"
                 }
                 result["components"].append(current_component)
-            elif line.startswith('    PKG_TYPE:') and current_component:
-                current_component["info"]["type"] = line.split(':', 1)[1]
-            elif line.startswith('    PKG_IDENTIFIER:') and current_component:
-                current_component["info"]["identifier"] = line.split(':', 1)[1]
-            elif line.startswith('    PKG_VERSION:') and current_component:
-                current_component["info"]["version"] = line.split(':', 1)[1]
-            elif line.startswith('    PKG_LOCATION:') and current_component:
-                current_component["info"]["install_location"] = line.split(':', 1)[1]
-            elif line.startswith('    PKG_STATUS:') and current_component:
-                current_component["status"] = line.split(':', 1)[1]
-
-            # DMG information
-            elif line.startswith('DMG_INFO:'):
-                result["dmg_info"]["name"] = line.split(':', 1)[1]
-            elif line.startswith('DMG_MOUNTED:'):
-                result["dmg_info"]["mounted_path"] = line.split(':', 1)[1]
-            elif line.startswith('DMG_UNMOUNTED:'):
-                result["dmg_info"]["unmounted"] = True
-
-            # Script analysis
-            elif line.startswith('DEPRECATED_SHEBANG:'):
-                # Format: DEPRECATED_SHEBANG:script_path:shebang
-                parts = line.split(':', 2)
-                if len(parts) == 3:
-                    script_path, shebang = parts[1], parts[2]
-                    result["deprecated_dependencies"].append({
-                        "type": "deprecated_shebang",
-                        "script": script_path,
-                        "shebang": shebang,
-                        "severity": "warning"
-                    })
-            elif line.startswith('    DEPRECATED_SHEBANG:'):
-                # Component-level deprecated shebang
-                parts = line.split(':', 2)
-                if len(parts) == 3:
-                    script_path, shebang = parts[1], parts[2]
-                    result["deprecated_dependencies"].append({
-                        "type": "deprecated_shebang",
-                        "script": script_path.strip(),
-                        "shebang": shebang,
-                        "severity": "warning",
-                        "component": current_component["name"] if current_component else "unknown"
-                    })
-            elif line.startswith('CRITICAL_DEPRECATED_SHEBANG:'):
-                # Format: CRITICAL_DEPRECATED_SHEBANG:script_path:shebang
-                parts = line.split(':', 2)
-                if len(parts) == 3:
-                    script_path, shebang = parts[1], parts[2]
-                    result["critical_issues"].append({
-                        "type": "critical_deprecated_shebang",
-                        "script": script_path,
-                        "shebang": shebang,
-                        "severity": "critical",
-                        "description": "Python 2 usage - will break in macOS 12.3+"
-                    })
-            elif line.startswith('    CRITICAL_DEPRECATED_SHEBANG:'):
-                # Component-level critical deprecated shebang
-                parts = line.split(':', 2)
-                if len(parts) == 3:
-                    script_path, shebang = parts[1], parts[2]
-                    result["critical_issues"].append({
-                        "type": "critical_deprecated_shebang",
-                        "script": script_path.strip(),
-                        "shebang": shebang,
-                        "severity": "critical",
-                        "description": "Python 2 usage - will break in macOS 12.3+",
-                        "component": current_component["name"] if current_component else "unknown"
-                    })
-            elif line.startswith('PYTHON_USAGE:'):
-                # Format: PYTHON_USAGE:script_path
-                script_path = line.split(':', 1)[1]
-                result["python_usage"].append({
-                    "script": script_path,
-                    "type": "python_reference"
-                })
-            elif line.startswith('    PYTHON_USAGE:'):
-                # Component-level python usage
-                script_path = line.split(':', 1)[1].strip()
-                result["python_usage"].append({
-                    "script": script_path,
-                    "type": "python_reference",
-                    "component": current_component["name"] if current_component else "unknown"
-                })
-            elif line.startswith('ERROR:'):
-                error_msg = line.split(':', 1)[1]
-                result["errors"].append(error_msg)
+            elif key.startswith('    '):
+                # Component information (indented lines)
+                PackageAnalyzer._apply_component_line(result, current_component, key[4:], value)
+            else:
+                PackageAnalyzer._apply_top_level_line(result, key, value)
 
         return result
 
-    def get_analysis_summary(self, analysis_results: List[Dict[str, Any]]) -> Dict[str, Any]:
+    @staticmethod
+    def _apply_top_level_line(result: dict[str, Any], key: str, value: str) -> None:
+        """Apply a non-indented pkgcheck line (package, DMG, script analysis, error) to the result."""
+        if key in PackageAnalyzer._PACKAGE_INFO_KEYS:
+            result["package_info"][PackageAnalyzer._PACKAGE_INFO_KEYS[key]] = value
+        elif key == 'PKG_SIGNATURE':
+            result["signature"] = value
+        elif key == 'PKG_NOTARIZED':
+            result["notarized"] = value
+        elif key == 'DMG_INFO':
+            result["dmg_info"]["name"] = value
+        elif key == 'DMG_MOUNTED':
+            result["dmg_info"]["mounted_path"] = value
+        elif key == 'DMG_UNMOUNTED':
+            result["dmg_info"]["unmounted"] = True
+        elif key == 'ERROR':
+            result["errors"].append(value)
+        else:
+            PackageAnalyzer._apply_script_line(result, key, value, None)
+
+    @staticmethod
+    def _apply_component_line(
+        result: dict[str, Any], current_component: Optional[dict[str, Any]], key: str, value: str
+    ) -> None:
+        """Apply an indented pkgcheck line to the current component or the script analysis results."""
+        if key in PackageAnalyzer._COMPONENT_INFO_KEYS:
+            if current_component:
+                current_component["info"][PackageAnalyzer._COMPONENT_INFO_KEYS[key]] = value
+        elif key == 'PKG_STATUS':
+            if current_component:
+                current_component["status"] = value
+        else:
+            component_name = current_component["name"] if current_component else "unknown"
+            PackageAnalyzer._apply_script_line(result, key, value, component_name)
+
+    @staticmethod
+    def _apply_script_line(result: dict[str, Any], key: str, value: str, component_name: Optional[str]) -> None:
+        """
+        Apply a script analysis line (shebang or Python usage) to the result.
+
+        component_name is None for top-level lines; component-level lines are stripped and tagged.
+        """
+        if key == 'DEPRECATED_SHEBANG':
+            PackageAnalyzer._append_shebang_entry(result, value, component_name, critical=False)
+        elif key == 'CRITICAL_DEPRECATED_SHEBANG':
+            PackageAnalyzer._append_shebang_entry(result, value, component_name, critical=True)
+        elif key == 'PYTHON_USAGE':
+            # Format: PYTHON_USAGE:script_path
+            usage = {"script": value, "type": "python_reference"}
+            if component_name is not None:
+                usage["script"] = value.strip()
+                usage["component"] = component_name
+            result["python_usage"].append(usage)
+
+    @staticmethod
+    def _append_shebang_entry(
+        result: dict[str, Any], value: str, component_name: Optional[str], critical: bool
+    ) -> None:
+        """Append a (critical) deprecated shebang entry parsed from 'script_path:shebang'."""
+        script_path, separator, shebang = value.partition(':')
+        if not separator:
+            return
+
+        entry = {
+            "type": "deprecated_shebang",
+            "script": script_path,
+            "shebang": shebang,
+            "severity": "warning"
+        }
+        target = "deprecated_dependencies"
+        if critical:
+            entry["type"] = "critical_deprecated_shebang"
+            entry["severity"] = "critical"
+            entry["description"] = "Python 2 usage - will break in macOS 12.3+"
+            target = "critical_issues"
+        if component_name is not None:
+            entry["script"] = script_path.strip()
+            entry["component"] = component_name
+        result[target].append(entry)
+
+    @staticmethod
+    def get_analysis_summary(analysis_results: list[dict[str, Any]]) -> dict[str, Any]:
         """
         Generate a summary of all package analysis results.
 

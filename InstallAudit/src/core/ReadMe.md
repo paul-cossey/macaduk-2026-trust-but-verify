@@ -8,6 +8,7 @@ The `core` module contains the main orchestration logic and all configuration ma
 |------|----------------|---------|
 | `auto_update_tester.py` | `AutoUpdateTester` | Main orchestrator — drives the entire test workflow |
 | `config_manager.py` | `get_config()` | Manages `~/.install_audit.json` — API keys, feature flags, defaults |
+| `key_validation.py` | `validate_api_keys()` | Checks the VirusTotal and ThreatLabs keys at startup and offers to replace an unusable key |
 | `config.py` | `security_tools`, `event_formatting`, `report_config` | Legacy configuration dictionaries for security tools and report formatting |
 | `exceptions.py` | Custom exceptions | `CatalogError`, `InstallationError`, etc. |
 
@@ -105,8 +106,10 @@ When disabled, each feature prints a skip message (e.g., "Icon extraction disabl
 
 ### Security
 
-- API keys are masked when displayed (`--show` reveals only last 4 characters)
-- Config file lives in your home directory with standard permissions
+- API keys are masked when displayed: `configure.py --show` prints a fixed mask, and interactive setup shows only the last 4 characters of a current key
+- Config file lives in your home directory and is written owner-only (0600) via an atomic replace; under `sudo` it keeps your ownership; if it can't (e.g. a root-squashed NFS home) the save fails with an error and the existing file is left untouched
+- A config file that can't be fully loaded is copied to a timestamped `.bak` before the next save, and the save is refused if that copy fails
+- `configure.py` exits 1 if a save fails
 - Environment variables take precedence for CI/CD usage
 
 ### Troubleshooting

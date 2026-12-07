@@ -75,18 +75,6 @@ class ProfileGenerationError(InstallAuditError):
     pass
 
 
-class RecipeError(InstallAuditError):
-    """Raised when AutoPkg recipe operations fail.
-
-    Examples:
-        - Recipe generation failures
-        - Recipe update errors
-        - Invalid recipe format
-    """
-
-    pass
-
-
 class ManifestError(InstallAuditError):
     """Raised when Munki manifest operations fail.
 

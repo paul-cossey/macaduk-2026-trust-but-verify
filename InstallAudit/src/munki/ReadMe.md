@@ -88,6 +88,12 @@ automatically when they are not present.
 2. Security monitoring runs in parallel — same scans as the Munki workflow
 3. No automated uninstallation step
 4. Useful for testing software not available via Munki
+5. The installer path (entered at the prompt or passed to `manual_install_and_test`) must be inside a home folder or
+   under `/Volumes`. The allowed home is the current user's; when running as root it is the logged-in console user's
+   instead (root's own home is used only if no console user is found), and a non-root run also accepts the console
+   user's home. Symlinks and `../` are resolved first, and anything that ends up elsewhere is rejected: the prompt asks
+   again (showing the resolved path when it differs from what you typed) and `manual_install_and_test` raises
+   `InstallationError`. A default save location outside those folders is flagged and not offered as the Enter default.
 
 ## Manifest Management
 
